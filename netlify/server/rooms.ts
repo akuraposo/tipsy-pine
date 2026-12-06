@@ -1,0 +1,1406 @@
+import { randomUUID } from "node:crypto";
+import {
+  BARNABY_TRIGGER_SEC,
+  BOT_PROFILES,
+  DT,
+  HOOK_MAP,
+  IDLE_ROOM_PRUNE_MS,
+  MATCH_DURATION_SEC,
+  ORNAMENTS,
+  PARTY_CODE_WORDS,
+  PHYSICS_PARAMS,
+  PICKLE_MIDNIGHT_BONUS,
+  PLAYER_PALETTE,
+  PORCH_DRAFT_END_SEC,
+  PORCH_DRAFT_START_SEC,
+  REACTION_LABELS,
+  SOLSTICE_RUSH_SEC,
+  SOLSTICE_SURVIVAL_BONUS,
+  TICK_HZ,
+  TRAY_ORNAMENT_POOL,
+  TRAY_REFILL_COOLDOWN_MS,
+} from "../../shared/constants.ts";
+import type {
+  ActiveHazard,
+  ClientMessage,
+  GallerySnapshot,
+  GameEvent,
+  HungOrnament,
+  MatchOutcome,
+  PlayerState,
+  RoomMode,
+  RoomPhase,
+  RoomSnapshot,
+  ServerMessage,
+  ServerTelemetry,
+  TrayOrnamentId,
+  TraySlot,
+} from "../../shared/types.ts";
+import { type BotMemory, createBotMemory, stepBots } from "./bots.ts";
+import { addGallerySnapshot, getGallerySnapshots } from "./gallery.ts";
+import {
+  type InternalPhysicsState,
+  createInitialPhysicsState,
+  determineToppler,
+  radToDeg,
+  stepPhysics,
+  toPublicPhysicsState,
+} from "./physics.ts";
+
+export interface SocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+const WS_OPEN = 1;
+
+interface RoomState {
+  code: string;
+  mode: RoomMode;
+  phase: RoomPhase;
+  timeRemainingSec: number;
+  matchDurationSec: number;
+  solsticeRush: boolean;
+  topperUnlocked: boolean;
+  topperClaimed: boolean;
+  outcome: MatchOutcome | null;
+  topplerId: string | null;
+  winnerId: string | null;
+  lastPlacerId: string | null;
+  lastPlaceHookId: string | null;
+  lastPlaceTick: number;
+  physics: InternalPhysicsState;
+  hooks: Record<string, HungOrnament>;
+  players: PlayerState[];
+  botMemories: Map<string, BotMemory>;
+  activeHazards: ActiveHazard[];
+  porchDraftTriggered: boolean;
+  porchDraftDir: -1 | 1;
+  barnabyTriggered: boolean;
+  solsticeTriggered: boolean;
+  solsticeBellDir: -1 | 1;
+  endedAtMs: number | null;
+  lastHumanActivityMs: number;
+}
+
+interface SocketSession {
+  roomCode: string;
+  playerId: string | null; // null for attract / read-only spectators
+  sessionToken: string;
+  isHost: boolean;
+}
+
+function randomTrayOrnament(): TrayOrnamentId {
+  return TRAY_ORNAMENT_POOL[
+    Math.floor(Math.random() * TRAY_ORNAMENT_POOL.length)
+  ];
+}
+
+function createInitialTray(): TraySlot[] {
+  // Ensure every player starts with a balanced, interesting opening hand
+  return [
+    { slotIndex: 0, ornamentId: "paper_star", refillAtMs: null },
+    { slotIndex: 1, ornamentId: "glass_bauble", refillAtMs: null },
+    {
+      slotIndex: 2,
+      ornamentId: Math.random() < 0.5 ? "copper_bell" : "nutcracker",
+      refillAtMs: null,
+    },
+  ];
+}
+
+function sanitizeName(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = raw
+    .replace(/[^\p{L}\p{N} _-]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 16);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function sanitizeRoomCode(raw: string | null): string {
+  const cleaned = (raw ?? "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 8);
+  return cleaned.length >= 2 ? cleaned : "";
+}
+
+export class TipsyServerCore {
+  private rooms = new Map<string, RoomState>();
+  private socketSessions = new Map<SocketLike, SocketSession>();
+  private tokenToPlayer = new Map<
+    string,
+    { roomCode: string; playerId: string }
+  >();
+  private lastReactAtByPlayer = new Map<string, number>();
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private startedAtMs = Date.now();
+  private tickSeq = 0;
+  private totalMatchesCompleted = 0;
+  private totalOrnamentsHung = 0;
+  private lastTickAtMs = Date.now();
+
+  ensureStarted(): void {
+    if (!this.rooms.has("ATTRACT")) {
+      this.createAttractRoom();
+    }
+    if (!this.tickTimer) {
+      this.startedAtMs = this.startedAtMs || Date.now();
+      this.lastTickAtMs = Date.now();
+      this.tickTimer = setInterval(() => {
+        this.tick();
+      }, Math.round(1000 / TICK_HZ));
+    }
+  }
+
+  stop(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  getHealthMetrics(): {
+    activeRooms: number;
+    activeSockets: number;
+    tickHz: number;
+  } {
+    return {
+      activeRooms: this.rooms.size,
+      activeSockets: this.socketSessions.size,
+      tickHz: TICK_HZ,
+    };
+  }
+
+  getTelemetry(includeRooms = true): ServerTelemetry {
+    const roomsList = includeRooms
+      ? Array.from(this.rooms.values()).map((r) => ({
+          code: r.code,
+          phase: r.phase,
+          players: r.players.length,
+          angleDeg: Number(radToDeg(r.physics.angleRad).toFixed(1)),
+        }))
+      : undefined;
+
+    return {
+      uptimeSec: Math.floor((Date.now() - this.startedAtMs) / 1000),
+      activeRooms: this.rooms.size,
+      activeSockets: this.socketSessions.size,
+      totalMatchesCompleted: this.totalMatchesCompleted,
+      totalOrnamentsHung: this.totalOrnamentsHung,
+      tickHz: TICK_HZ,
+      memoryRssMb:
+        typeof process !== "undefined" &&
+        typeof process.memoryUsage === "function"
+          ? Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1))
+          : 0,
+      ...(roomsList ? { rooms: roomsList } : {}),
+    };
+  }
+
+  handleHttpRequest(req: Request): Response {
+    this.ensureStarted();
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    };
+
+    let url: URL;
+    try {
+      url = new URL(req.url);
+    } catch {
+      return new Response(JSON.stringify({ error: "Invalid request URL" }), {
+        status: 400,
+        headers,
+      });
+    }
+    const pathname = url.pathname.replace(/\/+$/, "");
+
+    if (req.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...headers,
+          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        },
+      });
+    }
+
+    if (pathname === "/api/health" && req.method === "GET") {
+      const telemetry = this.getTelemetry(false);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          service: "tipsy-pine-server",
+          uptimeSec: telemetry.uptimeSec,
+          activeRooms: telemetry.activeRooms,
+          activeSockets: telemetry.activeSockets,
+          tickHz: telemetry.tickHz,
+          galleryCount: getGallerySnapshots().length,
+          timestamp: Date.now(),
+        }),
+        { status: 200, headers }
+      );
+    }
+
+    if (pathname === "/api/telemetry" && req.method === "GET") {
+      return new Response(JSON.stringify(this.getTelemetry(true)), {
+        status: 200,
+        headers,
+      });
+    }
+
+    if (pathname === "/api/gallery" && req.method === "GET") {
+      return new Response(
+        JSON.stringify({ items: getGallerySnapshots() }),
+        { status: 200, headers }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({ error: "Not found", path: pathname }),
+      { status: 404, headers }
+    );
+  }
+
+  handleSocketConnect(socket: SocketLike, url: URL): void {
+    this.ensureStarted();
+    if (socket.readyState !== WS_OPEN) return;
+
+    const modeParam = (url.searchParams.get("mode") ?? "attract").toLowerCase();
+    const rawCode = sanitizeRoomCode(url.searchParams.get("code"));
+    const safeCode = rawCode === "ATTRACT" ? "" : rawCode;
+    const rawName = url.searchParams.get("name");
+    const providedToken = (url.searchParams.get("token") ?? "")
+      .trim()
+      .slice(0, 64);
+    const sessionToken = providedToken || randomUUID();
+    const now = Date.now();
+
+    let room: RoomState | undefined;
+    let playerId: string | null = null;
+    let isHost = false;
+
+    if (modeParam === "attract") {
+      this.tokenToPlayer.delete(sessionToken);
+      room = this.rooms.get("ATTRACT") ?? this.createAttractRoom();
+      if (
+        room.phase === "ended" &&
+        room.endedAtMs !== null &&
+        now - room.endedAtMs >= 3500
+      ) {
+        this.resetRoomForRematch(room, now);
+      }
+      room.lastHumanActivityMs = now;
+      if (room.phase === "playing") {
+        let idx = 0;
+        for (const mem of room.botMemories.values()) {
+          if (mem.nextActionAtMs < now - 500) {
+            mem.nextActionAtMs = now + 250 + idx * 350;
+          }
+          idx += 1;
+        }
+      }
+    } else if (modeParam === "solo") {
+      // Re-attach only if explicit code matches an existing room with this token
+      if (safeCode && this.rooms.has(safeCode)) {
+        const existing = this.rooms.get(safeCode)!;
+        const match = existing.players.find(
+          (p) => !p.isBot && p.id === this.tokenToPlayer.get(sessionToken)?.playerId
+        );
+        if (match) {
+          room = existing;
+          playerId = match.id;
+          isHost = match.isHost;
+          match.connected = true;
+          room.lastHumanActivityMs = now;
+        }
+      }
+      if (!room) {
+        const code = this.generateRoomCode("S");
+        const playerName = sanitizeName(rawName, "You");
+        room = this.createGameRoom(code, "solo", "playing");
+        const human = this.addHumanPlayer(room, playerName, true);
+        this.fillBotsToFour(room, now);
+        playerId = human.id;
+        isHost = true;
+        this.tokenToPlayer.set(sessionToken, {
+          roomCode: room.code,
+          playerId: human.id,
+        });
+      }
+    } else if (modeParam === "host") {
+      if (safeCode && this.rooms.has(safeCode)) {
+        const existing = this.rooms.get(safeCode)!;
+        const match = existing.players.find(
+          (p) => !p.isBot && p.id === this.tokenToPlayer.get(sessionToken)?.playerId
+        );
+        if (match) {
+          room = existing;
+          playerId = match.id;
+          isHost = match.isHost;
+          match.connected = true;
+          room.lastHumanActivityMs = now;
+        }
+      }
+      if (!room) {
+        const code = this.generateRoomCode();
+        const playerName = sanitizeName(rawName, "Host");
+        room = this.createGameRoom(code, "party", "lobby");
+        const human = this.addHumanPlayer(room, playerName, true);
+        playerId = human.id;
+        isHost = true;
+        this.tokenToPlayer.set(sessionToken, {
+          roomCode: room.code,
+          playerId: human.id,
+        });
+      }
+    } else {
+      // mode=join (or reconnect)
+      const explicitCodeParam = url.searchParams.has("code");
+      const tokenMapping = this.tokenToPlayer.get(sessionToken);
+      const tokenCode =
+        tokenMapping && tokenMapping.roomCode !== "ATTRACT"
+          ? tokenMapping.roomCode
+          : "";
+      const targetCode = explicitCodeParam ? safeCode : tokenCode;
+      room = targetCode ? this.rooms.get(targetCode) : undefined;
+
+      if (!room) {
+        const fallbackCode = targetCode || this.generateRoomCode();
+        room = this.createGameRoom(fallbackCode, "party", "lobby");
+      }
+
+      room.lastHumanActivityMs = now;
+
+      // Re-attach existing human with matching sessionToken in this room
+      if (tokenMapping && tokenMapping.roomCode === room.code) {
+        const existingPlayer = room.players.find(
+          (p) => p.id === tokenMapping.playerId && !p.isBot
+        );
+        if (existingPlayer) {
+          existingPlayer.connected = true;
+          playerId = existingPlayer.id;
+          isHost = existingPlayer.isHost;
+        }
+      }
+
+      if (!playerId) {
+        const guestName = sanitizeName(
+          rawName,
+          `Guest ${room.players.filter((p) => !p.isBot).length + 1}`
+        );
+        const humanCount = room.players.filter((p) => !p.isBot).length;
+        if (humanCount < 4) {
+          // If playing or ended and a bot seat exists, hot-swap a bot out (preserving podium winner/toppler if ended)
+          let botIndex = room.players.findIndex(
+            (p) => p.isBot && !p.isWinner && !p.isToppler
+          );
+          if (botIndex === -1) {
+            botIndex = room.players.findIndex((p) => p.isBot);
+          }
+          if (botIndex !== -1 && room.players.length >= 4) {
+            const replacedBot = room.players[botIndex];
+            room.botMemories.delete(replacedBot.id);
+            const newHuman = this.createHumanPlayer(
+              guestName,
+              false,
+              replacedBot.color,
+              replacedBot.mittenPattern
+            );
+            room.players.splice(botIndex, 1, newHuman);
+            playerId = newHuman.id;
+          } else {
+            const newHuman = this.addHumanPlayer(
+              room,
+              guestName,
+              room.players.length === 0
+            );
+            playerId = newHuman.id;
+            isHost = newHuman.isHost;
+          }
+          if (playerId) {
+            this.tokenToPlayer.set(sessionToken, {
+              roomCode: room.code,
+              playerId,
+            });
+          }
+        }
+      }
+    }
+
+    const session: SocketSession = {
+      roomCode: room.code,
+      playerId,
+      sessionToken,
+      isHost,
+    };
+    this.socketSessions.set(socket, session);
+
+    this.sendToSocket(socket, {
+      type: "welcome",
+      playerId: playerId ?? `spectator-${sessionToken.slice(0, 8)}`,
+      sessionToken,
+      roomCode: room.code,
+      mode: room.mode,
+      isHost,
+    });
+
+    this.sendToSocket(socket, {
+      type: "state",
+      tickSeq: this.tickSeq,
+      serverTs: Date.now(),
+      room: this.toRoomSnapshot(room),
+      telemetry: this.getTelemetry(true),
+    });
+
+    this.sendToSocket(socket, {
+      type: "gallery_update",
+      items: getGallerySnapshots(),
+    });
+  }
+
+  handleSocketMessage(socket: SocketLike, rawData: string): void {
+    const session = this.socketSessions.get(socket);
+    if (!session) return;
+    if (typeof rawData !== "string" || rawData.length > 4096) return;
+
+    let msg: ClientMessage;
+    try {
+      msg = JSON.parse(rawData) as ClientMessage;
+    } catch {
+      return;
+    }
+
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+
+    if (msg.type === "ping") {
+      if (typeof msg.clientTs !== "number" || !Number.isFinite(msg.clientTs)) {
+        return;
+      }
+      this.sendToSocket(socket, {
+        type: "pong",
+        clientTs: msg.clientTs,
+        serverTs: Date.now(),
+      });
+      return;
+    }
+
+    const room = this.rooms.get(session.roomCode);
+    if (!room) return;
+    room.lastHumanActivityMs = Date.now();
+
+    const player = session.playerId
+      ? room.players.find((p) => p.id === session.playerId)
+      : undefined;
+    if (!player) return;
+
+    switch (msg.type) {
+      case "cursor": {
+        if (
+          typeof msg.x === "number" &&
+          Number.isFinite(msg.x) &&
+          typeof msg.y === "number" &&
+          Number.isFinite(msg.y)
+        ) {
+          player.cursorX = Math.max(-1.4, Math.min(1.4, msg.x));
+          player.cursorY = Math.max(-0.1, Math.min(1.2, msg.y));
+        }
+        if (
+          msg.selectedSlot === null ||
+          msg.selectedSlot === -1 ||
+          (Number.isInteger(msg.selectedSlot) &&
+            msg.selectedSlot >= 0 &&
+            msg.selectedSlot <= 2)
+        ) {
+          player.selectedSlot = msg.selectedSlot;
+        }
+        break;
+      }
+
+      case "set_name": {
+        const nextName = sanitizeName(msg.name, player.name);
+        player.name = nextName;
+        for (const hung of Object.values(room.hooks)) {
+          if (hung.playerId === player.id) {
+            hung.playerName = nextName;
+          }
+        }
+        break;
+      }
+
+      case "start_match": {
+        const hostConnected = room.players.some(
+          (p) => !p.isBot && p.isHost && p.connected
+        );
+        if (
+          room.mode === "party" &&
+          room.phase === "lobby" &&
+          (player.isHost || !hostConnected)
+        ) {
+          this.fillBotsToFour(room, Date.now());
+          room.phase = "playing";
+          room.timeRemainingSec = room.matchDurationSec;
+          this.broadcastRoomState(room);
+        }
+        break;
+      }
+
+      case "play_again": {
+        if (room.mode !== "attract" && room.phase === "ended") {
+          this.resetRoomForRematch(room, Date.now());
+          this.broadcastRoomState(room);
+        }
+        break;
+      }
+
+      case "react": {
+        if (
+          typeof msg.reaction !== "string" ||
+          !Object.hasOwn(REACTION_LABELS, msg.reaction)
+        ) {
+          break;
+        }
+        const now = Date.now();
+        const prevReact = this.lastReactAtByPlayer.get(player.id) ?? 0;
+        if (now - prevReact < 400) break;
+        this.lastReactAtByPlayer.set(player.id, now);
+        const text = REACTION_LABELS[msg.reaction];
+        this.broadcastRoomEvent(room, {
+          kind: "reaction",
+          playerId: player.id,
+          text,
+          x: player.cursorX,
+          y: player.cursorY,
+        });
+        break;
+      }
+
+      case "place_ornament": {
+        if (
+          typeof msg.hookId !== "string" ||
+          !Number.isInteger(msg.slotIndex)
+        ) {
+          break;
+        }
+        this.attemptPlaceOrnament(
+          room,
+          player,
+          msg.slotIndex,
+          msg.hookId,
+          socket
+        );
+        break;
+      }
+    }
+  }
+
+  handleSocketClose(socket: SocketLike): void {
+    const session = this.socketSessions.get(socket);
+    if (!session) return;
+    this.socketSessions.delete(socket);
+
+    const room = this.rooms.get(session.roomCode);
+    if (!room || !session.playerId) return;
+
+    const stillConnectedElsewhere = Array.from(
+      this.socketSessions.values()
+    ).some(
+      (s) => s.roomCode === session.roomCode && s.playerId === session.playerId
+    );
+    if (!stillConnectedElsewhere) {
+      const player = room.players.find((p) => p.id === session.playerId);
+      if (player) {
+        player.connected = false;
+      }
+    }
+    room.lastHumanActivityMs = Date.now();
+  }
+
+  private attemptPlaceOrnament(
+    room: RoomState,
+    player: PlayerState,
+    slotIndex: number,
+    hookId: string,
+    requestSocket?: SocketLike
+  ): void {
+    const reject = (reason: "taken" | "cooldown" | "locked") => {
+      if (requestSocket) {
+        this.sendToSocket(requestSocket, {
+          type: "event",
+          event: { kind: "slot_rejected", hookId, reason },
+        });
+      }
+    };
+
+    if (room.phase !== "playing") {
+      reject("locked");
+      return;
+    }
+
+    const hook = Object.hasOwn(HOOK_MAP, hookId) ? HOOK_MAP[hookId] : undefined;
+    if (!hook) {
+      reject("locked");
+      return;
+    }
+
+    if (hook.apexOnly) {
+      if (!room.topperUnlocked) {
+        reject("locked");
+        return;
+      }
+      if (room.hooks[hookId] || room.topperClaimed || player.topperUsed) {
+        reject("taken");
+        return;
+      }
+      if (slotIndex !== -1) {
+        reject("locked");
+        return;
+      }
+      const topperDef = ORNAMENTS.topper;
+      const hung: HungOrnament = {
+        hookId,
+        ornamentId: "topper",
+        playerId: player.id,
+        playerName: player.name,
+        playerColor: player.color,
+        placedAtTick: this.tickSeq,
+        pointsAwarded: topperDef.basePoints,
+        isSolstice2x: false,
+      };
+      room.hooks[hookId] = hung;
+      room.topperClaimed = true;
+      player.topperUsed = true;
+      if (player.selectedSlot === -1) {
+        player.selectedSlot = null;
+      }
+      player.score += topperDef.basePoints;
+      player.ornamentsPlaced += 1;
+      room.lastPlacerId = player.id;
+      room.lastPlaceHookId = hookId;
+      room.lastPlaceTick = this.tickSeq;
+      this.totalOrnamentsHung += 1;
+
+      this.broadcastRoomEvent(room, {
+        kind: "placed",
+        hookId,
+        ornamentId: "topper",
+        playerId: player.id,
+        pointsAwarded: topperDef.basePoints,
+        isSolstice2x: false,
+      });
+      return;
+    }
+
+    // Standard tray ornament placement
+    if (room.hooks[hookId]) {
+      reject("taken");
+      return;
+    }
+
+    const slot = player.tray[slotIndex];
+    if (!slot) {
+      reject("locked");
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      slot.ornamentId === null ||
+      (slot.refillAtMs !== null && now < slot.refillAtMs)
+    ) {
+      reject("cooldown");
+      return;
+    }
+
+    const ornamentId = slot.ornamentId;
+    const ornDef = ORNAMENTS[ornamentId];
+    const isSolstice2x = room.solsticeRush;
+    const baseTierPoints = Math.round(ornDef.basePoints * hook.multiplier);
+    const pointsAwarded = isSolstice2x ? baseTierPoints * 2 : baseTierPoints;
+
+    const hung: HungOrnament = {
+      hookId,
+      ornamentId,
+      playerId: player.id,
+      playerName: player.name,
+      playerColor: player.color,
+      placedAtTick: this.tickSeq,
+      pointsAwarded,
+      isSolstice2x,
+    };
+
+    room.hooks[hookId] = hung;
+    player.score += pointsAwarded;
+    player.ornamentsPlaced += 1;
+    if (ornamentId === "glass_pickle") {
+      player.pickleCount += 1;
+    }
+
+    slot.ornamentId = null;
+    slot.refillAtMs = now + TRAY_REFILL_COOLDOWN_MS;
+    if (player.selectedSlot === slotIndex) {
+      player.selectedSlot = null;
+    }
+
+    room.lastPlacerId = player.id;
+    room.lastPlaceHookId = hookId;
+    room.lastPlaceTick = this.tickSeq;
+    this.totalOrnamentsHung += 1;
+
+    this.broadcastRoomEvent(room, {
+      kind: "placed",
+      hookId,
+      ornamentId,
+      playerId: player.id,
+      pointsAwarded,
+      isSolstice2x,
+    });
+  }
+
+  private tick(): void {
+    const now = Date.now();
+    const rawDt = (now - this.lastTickAtMs) / 1000;
+    this.lastTickAtMs = now;
+    const dt = rawDt > 0 && rawDt < 0.25 ? rawDt : DT;
+    this.tickSeq += 1;
+
+    for (const [code, room] of this.rooms.entries()) {
+      const roomSockets = this.countRoomSockets(code);
+
+      // Prune idle non-attract rooms with no connected human sockets after 120s
+      if (room.mode !== "attract") {
+        if (
+          roomSockets === 0 &&
+          now - room.lastHumanActivityMs > IDLE_ROOM_PRUNE_MS
+        ) {
+          this.rooms.delete(code);
+          for (const [token, mapping] of this.tokenToPlayer.entries()) {
+            if (mapping.roomCode === code) {
+              this.tokenToPlayer.delete(token);
+            }
+          }
+          for (const p of room.players) {
+            this.lastReactAtByPlayer.delete(p.id);
+          }
+          continue;
+        }
+      } else if (roomSockets === 0) {
+        // Save CPU while zero visitors are connected to the Attract stream
+        continue;
+      }
+
+      if (room.phase === "playing") {
+        this.stepPlayingRoom(room, now, dt);
+      } else if (
+        room.phase === "ended" &&
+        room.mode === "attract" &&
+        room.endedAtMs !== null &&
+        now - room.endedAtMs >= 3500
+      ) {
+        this.resetRoomForRematch(room, now);
+      }
+
+      // Broadcast 30Hz state snapshot to sockets in this room
+      if (roomSockets > 0) {
+        this.broadcastRoomState(room, now);
+      }
+    }
+  }
+
+  private stepPlayingRoom(room: RoomState, nowMs: number, dt: number): void {
+    room.timeRemainingSec = Math.max(0, room.timeRemainingSec - dt);
+
+    // Refill expired tray slots
+    for (const player of room.players) {
+      for (const slot of player.tray) {
+        if (slot.refillAtMs !== null && nowMs >= slot.refillAtMs) {
+          slot.ornamentId = randomTrayOrnament();
+          slot.refillAtMs = null;
+        }
+      }
+    }
+
+    // Match pacing hazards
+    let windTorque = 0;
+    let catImpulse = 0;
+
+    if (
+      !room.porchDraftTriggered &&
+      room.timeRemainingSec <= PORCH_DRAFT_START_SEC
+    ) {
+      room.porchDraftTriggered = true;
+      room.porchDraftDir = Math.random() < 0.5 ? -1 : 1;
+      room.activeHazards.push({
+        kind: "porch_draft",
+        label: "Porch Draft!",
+        direction: room.porchDraftDir,
+        endsAtSec: PORCH_DRAFT_END_SEC,
+      });
+      this.broadcastRoomEvent(room, {
+        kind: "hazard",
+        hazard: "porch_draft",
+        direction: room.porchDraftDir,
+        label:
+          room.porchDraftDir > 0
+            ? "Porch Draft blowing East →"
+            : "← Porch Draft blowing West",
+      });
+    }
+
+    if (
+      room.timeRemainingSec <= PORCH_DRAFT_START_SEC &&
+      room.timeRemainingSec > PORCH_DRAFT_END_SEC
+    ) {
+      const gustMod = 1 + 0.25 * Math.sin(nowMs * 0.005);
+      windTorque =
+        room.porchDraftDir * PHYSICS_PARAMS.windTorqueMag * gustMod;
+    }
+
+    if (!room.barnabyTriggered && room.timeRemainingSec <= BARNABY_TRIGGER_SEC) {
+      room.barnabyTriggered = true;
+      const curAngle = radToDeg(room.physics.angleRad);
+      const dir: -1 | 1 =
+        Math.abs(curAngle) > 4
+          ? curAngle >= 0
+            ? 1
+            : -1
+          : Math.random() < 0.5
+          ? -1
+          : 1;
+      catImpulse = dir * PHYSICS_PARAMS.catImpulseRadPerSec;
+      room.activeHazards.push({
+        kind: "barnaby_cat",
+        label: "Barnaby the Cat!",
+        direction: dir,
+        endsAtSec: Math.max(0, BARNABY_TRIGGER_SEC - 3),
+      });
+      this.broadcastRoomEvent(room, {
+        kind: "hazard",
+        hazard: "barnaby_cat",
+        direction: dir,
+        label: "Barnaby swiped the lower bough!",
+      });
+    }
+
+    if (!room.solsticeTriggered && room.timeRemainingSec <= SOLSTICE_RUSH_SEC) {
+      room.solsticeTriggered = true;
+      room.solsticeRush = true;
+      room.topperUnlocked = true;
+      const curAngle = radToDeg(room.physics.angleRad);
+      room.solsticeBellDir =
+        Math.abs(curAngle) > 2
+          ? curAngle >= 0
+            ? 1
+            : -1
+          : Math.random() < 0.5
+            ? -1
+            : 1;
+      room.activeHazards.push({
+        kind: "solstice_rush",
+        label: "Solstice Bell Rush 2×",
+        direction: 0,
+        endsAtSec: 0,
+      });
+      this.broadcastRoomEvent(room, {
+        kind: "hazard",
+        hazard: "solstice_rush",
+        label: "Solstice Bell Rush! 2× Points + Apex Topper Unlocked!",
+      });
+    }
+
+    if (room.solsticeRush) {
+      const elapsedRush = SOLSTICE_RUSH_SEC - room.timeRemainingSec;
+      windTorque +=
+        room.solsticeBellDir *
+        PHYSICS_PARAMS.solsticeSwayTorque *
+        (0.4 + 0.6 * Math.sin(elapsedRush * 1.35));
+    }
+
+    // Expire completed hazards
+    room.activeHazards = room.activeHazards.filter(
+      (h) => room.timeRemainingSec > h.endsAtSec
+    );
+
+    // Step server-hosted AI bots
+    const botOutputs = stepBots(
+      room.players,
+      room.botMemories,
+      room.hooks,
+      radToDeg(room.physics.angleRad),
+      windTorque,
+      room.topperUnlocked,
+      room.topperClaimed,
+      nowMs,
+      dt,
+      radToDeg(room.physics.angularVelRad)
+    );
+
+    for (const action of room.timeRemainingSec > 0 ? botOutputs.placements : []) {
+      const bot = room.players.find((p) => p.id === action.playerId);
+      if (bot) {
+        this.attemptPlaceOrnament(room, bot, action.slotIndex, action.hookId);
+      }
+    }
+
+    for (const rAction of botOutputs.reactions) {
+      const bot = room.players.find((p) => p.id === rAction.playerId);
+      if (bot) {
+        this.broadcastRoomEvent(room, {
+          kind: "reaction",
+          playerId: bot.id,
+          text: REACTION_LABELS[rAction.reaction],
+          x: bot.cursorX,
+          y: bot.cursorY,
+        });
+      }
+    }
+
+    // Step deterministic 30Hz inverted pendulum physics (substep if event loop stalled)
+    const substeps = dt > DT * 1.5 ? Math.min(8, Math.ceil(dt / DT)) : 1;
+    const subDt = dt / substeps;
+    for (let step = 0; step < substeps; step++) {
+      const physResult = stepPhysics(
+        room.hooks,
+        room.players,
+        room.physics,
+        windTorque,
+        step === 0 ? catImpulse : 0,
+        subDt
+      );
+
+      for (const shatter of physResult.shatterEvents) {
+        this.broadcastRoomEvent(room, shatter);
+      }
+
+      if (physResult.newlyCollapsed) {
+        this.finishMatch(room, "timber", nowMs);
+        return;
+      }
+    }
+
+    if (room.timeRemainingSec <= 0) {
+      this.finishMatch(room, "standing", nowMs);
+    }
+  }
+
+  private finishMatch(
+    room: RoomState,
+    outcome: MatchOutcome,
+    nowMs: number
+  ): void {
+    room.phase = "ended";
+    room.outcome = outcome;
+    room.endedAtMs = nowMs;
+
+    const finalAngleDeg = Number(radToDeg(room.physics.angleRad).toFixed(1)) || 0;
+    let topplerId: string | null = null;
+
+    if (outcome === "timber") {
+      topplerId = determineToppler(
+        room.hooks,
+        room.players,
+        finalAngleDeg,
+        room.lastPlacerId,
+        room.lastPlaceHookId,
+        this.tickSeq - room.lastPlaceTick
+      );
+      room.topplerId = topplerId;
+      for (const p of room.players) {
+        if (p.id === topplerId) {
+          p.isToppler = true;
+          p.score = 0; // Paper Crown of Shame — locked to last place
+        }
+      }
+    } else {
+      // STILL STANDING! Solstice Survival Bonus + Heirloom Pickle Midnight Bonus
+      const pickleCounts = new Map<string, number>();
+      for (const hung of Object.values(room.hooks)) {
+        if (hung.ornamentId === "glass_pickle") {
+          pickleCounts.set(
+            hung.playerId,
+            (pickleCounts.get(hung.playerId) ?? 0) + 1
+          );
+        }
+      }
+      for (const p of room.players) {
+        const survivingPickles = pickleCounts.get(p.id) ?? 0;
+        p.pickleCount = survivingPickles;
+        p.score +=
+          SOLSTICE_SURVIVAL_BONUS + survivingPickles * PICKLE_MIDNIGHT_BONUS;
+      }
+    }
+
+    // Determine winner among eligible (non-toppler) players with deterministic tie-breakers
+    const eligible = room.players.filter((p) => !p.isToppler);
+    const ranked = (eligible.length > 0 ? eligible : room.players)
+      .slice()
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.ornamentsPlaced !== a.ornamentsPlaced) {
+          return b.ornamentsPlaced - a.ornamentsPlaced;
+        }
+        if (b.topperUsed !== a.topperUsed) {
+          return Number(b.topperUsed) - Number(a.topperUsed);
+        }
+        if (b.isBot !== a.isBot) {
+          return Number(!b.isBot) - Number(!a.isBot);
+        }
+        if (b.connected !== a.connected) {
+          return Number(b.connected) - Number(a.connected);
+        }
+        return a.id.localeCompare(b.id);
+      });
+
+    const winner = ranked[0] ?? null;
+    if (winner) {
+      winner.isWinner = true;
+      room.winnerId = winner.id;
+    }
+
+    const topplerPlayer = topplerId
+      ? room.players.find((p) => p.id === topplerId) ?? null
+      : null;
+
+    const caption =
+      outcome === "standing"
+        ? `STILL STANDING! · Room ${room.code} · +120 Solstice Bonus`
+        : `TIMBER! at ${finalAngleDeg >= 0 ? "+" : ""}${finalAngleDeg}° · Room ${room.code}${
+            topplerPlayer ? ` · Toppler: ${topplerPlayer.name}` : ""
+          }`;
+
+    const snapshot: GallerySnapshot = {
+      id: `snap-${room.code}-${nowMs}`,
+      roomCode: room.code,
+      outcome,
+      finalAngleDeg,
+      winnerName: winner?.name ?? "Unknown",
+      winnerScore: winner?.score ?? 0,
+      topplerName: topplerPlayer?.name ?? null,
+      caption,
+      createdAt: nowMs,
+      hooks: Object.values(room.hooks).map((h) => ({
+        hookId: h.hookId,
+        ornamentId: h.ornamentId,
+        playerColor: h.playerColor,
+      })),
+    };
+
+    if (room.mode !== "attract") {
+      this.totalMatchesCompleted += 1;
+      const updatedGallery = addGallerySnapshot(snapshot);
+      this.broadcastGlobalGallery(updatedGallery);
+    }
+
+    this.broadcastRoomEvent(room, {
+      kind: "match_end",
+      outcome,
+      topplerId,
+      snapshot,
+    });
+    this.broadcastRoomState(room, nowMs);
+  }
+
+  private createAttractRoom(): RoomState {
+    const room = this.createGameRoom("ATTRACT", "attract", "playing");
+    const now = Date.now();
+    this.fillBotsToFour(room, now, 3);
+    // Speed up initial bot placement so visitors see live action immediately
+    let idx = 0;
+    for (const mem of room.botMemories.values()) {
+      mem.nextActionAtMs = now + 250 + idx * 350;
+      idx += 1;
+    }
+    return room;
+  }
+
+  private createGameRoom(
+    code: string,
+    mode: RoomMode,
+    phase: RoomPhase
+  ): RoomState {
+    const now = Date.now();
+    const room: RoomState = {
+      code,
+      mode,
+      phase,
+      timeRemainingSec: MATCH_DURATION_SEC,
+      matchDurationSec: MATCH_DURATION_SEC,
+      solsticeRush: false,
+      topperUnlocked: false,
+      topperClaimed: false,
+      outcome: null,
+      topplerId: null,
+      winnerId: null,
+      lastPlacerId: null,
+      lastPlaceHookId: null,
+      lastPlaceTick: 0,
+      physics: createInitialPhysicsState(),
+      hooks: {},
+      players: [],
+      botMemories: new Map(),
+      activeHazards: [],
+      porchDraftTriggered: false,
+      porchDraftDir: 1,
+      barnabyTriggered: false,
+      solsticeTriggered: false,
+      solsticeBellDir: 1,
+      endedAtMs: null,
+      lastHumanActivityMs: now,
+    };
+    this.rooms.set(code, room);
+    return room;
+  }
+
+  private resetRoomForRematch(room: RoomState, nowMs: number): void {
+    room.phase = "playing";
+    room.timeRemainingSec = room.matchDurationSec;
+    room.solsticeRush = false;
+    room.topperUnlocked = false;
+    room.topperClaimed = false;
+    room.outcome = null;
+    room.topplerId = null;
+    room.winnerId = null;
+    room.lastPlacerId = null;
+    room.lastPlaceHookId = null;
+    room.lastPlaceTick = 0;
+    room.physics = createInitialPhysicsState();
+    room.hooks = {};
+    room.activeHazards = [];
+    room.porchDraftTriggered = false;
+    room.barnabyTriggered = false;
+    room.solsticeTriggered = false;
+    room.solsticeBellDir = 1;
+    room.endedAtMs = null;
+    room.lastHumanActivityMs = nowMs;
+
+    let botIdx = 0;
+    for (const p of room.players) {
+      p.score = 0;
+      p.ornamentsPlaced = 0;
+      p.pickleCount = 0;
+      p.isToppler = false;
+      p.isWinner = false;
+      p.topperUsed = false;
+      p.selectedSlot = null;
+      p.tray = createInitialTray();
+      if (p.isBot) {
+        room.botMemories.set(p.id, createBotMemory(nowMs, botIdx));
+        botIdx += 1;
+      }
+    }
+  }
+
+  private addHumanPlayer(
+    room: RoomState,
+    name: string,
+    isHost: boolean
+  ): PlayerState {
+    const palette =
+      PLAYER_PALETTE[room.players.length % PLAYER_PALETTE.length];
+    const player = this.createHumanPlayer(
+      name,
+      isHost,
+      palette.color,
+      palette.mittenPattern
+    );
+    room.players.push(player);
+    return player;
+  }
+
+  private createHumanPlayer(
+    name: string,
+    isHost: boolean,
+    color: string,
+    mittenPattern: PlayerState["mittenPattern"]
+  ): PlayerState {
+    return {
+      id: `p-${randomUUID().slice(0, 8)}`,
+      name,
+      isBot: false,
+      color,
+      mittenPattern,
+      score: 0,
+      ornamentsPlaced: 0,
+      pickleCount: 0,
+      connected: true,
+      isHost,
+      isToppler: false,
+      isWinner: false,
+      cursorX: 0,
+      cursorY: 0.45,
+      selectedSlot: null,
+      tray: createInitialTray(),
+      topperUsed: false,
+    };
+  }
+
+  private fillBotsToFour(
+    room: RoomState,
+    nowMs: number,
+    targetCount = 4
+  ): void {
+    const existingNames = new Set(room.players.map((p) => p.name));
+    const usedColors = new Set(room.players.map((p) => p.color));
+    let botCounter = room.players.filter((p) => p.isBot).length;
+
+    for (const profile of BOT_PROFILES) {
+      if (room.players.length >= targetCount) break;
+      if (existingNames.has(profile.name)) continue;
+
+      const paletteFallback = usedColors.has(profile.color)
+        ? PLAYER_PALETTE.find((entry) => !usedColors.has(entry.color))
+        : undefined;
+      const color = paletteFallback?.color ?? profile.color;
+      const mittenPattern = paletteFallback?.mittenPattern ?? profile.mittenPattern;
+
+      const botId = `bot-${profile.name.toLowerCase()}-${randomUUID().slice(0, 4)}`;
+      const bot: PlayerState = {
+        id: botId,
+        name: profile.name,
+        isBot: true,
+        botPersona: profile.persona,
+        color,
+        mittenPattern,
+        score: 0,
+        ornamentsPlaced: 0,
+        pickleCount: 0,
+        connected: true,
+        isHost: false,
+        isToppler: false,
+        isWinner: false,
+        cursorX: (botCounter - 1) * 0.4,
+        cursorY: 0.45,
+        selectedSlot: null,
+        tray: createInitialTray(),
+        topperUsed: false,
+      };
+      room.players.push(bot);
+      room.botMemories.set(bot.id, createBotMemory(nowMs, botCounter));
+      existingNames.add(profile.name);
+      usedColors.add(color);
+      botCounter += 1;
+    }
+  }
+
+  private generateRoomCode(prefix?: string): string {
+    if (!prefix) {
+      for (const word of PARTY_CODE_WORDS) {
+        if (!this.rooms.has(word)) return word;
+      }
+    }
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    for (let attempt = 0; attempt < 50; attempt++) {
+      let code = prefix ?? "";
+      while (code.length < 4) {
+        code += alphabet[Math.floor(Math.random() * alphabet.length)];
+      }
+      if (!this.rooms.has(code)) return code;
+    }
+    let fallback = `${prefix ?? "P"}${Math.floor(100 + Math.random() * 899)}`;
+    while (this.rooms.has(fallback)) {
+      fallback = `${prefix ?? "P"}${Math.floor(1000 + Math.random() * 8999)}`;
+    }
+    return fallback;
+  }
+
+  private toRoomSnapshot(room: RoomState): RoomSnapshot {
+    return {
+      code: room.code,
+      mode: room.mode,
+      phase: room.phase,
+      timeRemainingSec: Number(room.timeRemainingSec.toFixed(2)),
+      matchDurationSec: room.matchDurationSec,
+      solsticeRush: room.solsticeRush,
+      topperUnlocked: room.topperUnlocked,
+      topperClaimed: room.topperClaimed,
+      outcome: room.outcome,
+      topplerId: room.topplerId,
+      winnerId: room.winnerId,
+      lastPlacerId: room.lastPlacerId,
+      physics: toPublicPhysicsState(room.physics),
+      hooks: room.hooks,
+      players: room.players,
+      activeHazards: room.activeHazards,
+    };
+  }
+
+  private countRoomSockets(roomCode: string): number {
+    let count = 0;
+    for (const session of this.socketSessions.values()) {
+      if (session.roomCode === roomCode) count += 1;
+    }
+    return count;
+  }
+
+  private sendToSocket(socket: SocketLike, msg: ServerMessage): void {
+    if (socket.readyState !== WS_OPEN) return;
+    try {
+      socket.send(JSON.stringify(msg));
+    } catch {
+      // Socket closed mid-send; close handler will clean up
+    }
+  }
+
+  private broadcastRoomState(room: RoomState, nowMs = Date.now()): void {
+    const payload = JSON.stringify({
+      type: "state",
+      tickSeq: this.tickSeq,
+      serverTs: nowMs,
+      room: this.toRoomSnapshot(room),
+      telemetry: this.getTelemetry(true),
+    } satisfies ServerMessage);
+
+    for (const [socket, session] of this.socketSessions.entries()) {
+      if (session.roomCode === room.code && socket.readyState === WS_OPEN) {
+        try {
+          socket.send(payload);
+        } catch {
+          // Ignore broken pipe
+        }
+      }
+    }
+  }
+
+  private broadcastRoomEvent(room: RoomState, event: GameEvent): void {
+    const payload = JSON.stringify({
+      type: "event",
+      event,
+    } satisfies ServerMessage);
+
+    for (const [socket, session] of this.socketSessions.entries()) {
+      if (session.roomCode === room.code && socket.readyState === WS_OPEN) {
+        try {
+          socket.send(payload);
+        } catch {
+          // Ignore broken pipe
+        }
+      }
+    }
+  }
+
+  private broadcastGlobalGallery(items: GallerySnapshot[]): void {
+    const payload = JSON.stringify({
+      type: "gallery_update",
+      items,
+    } satisfies ServerMessage);
+
+    for (const socket of this.socketSessions.keys()) {
+      if (socket.readyState === WS_OPEN) {
+        try {
+          socket.send(payload);
+        } catch {
+          // Ignore broken pipe
+        }
+      }
+    }
+  }
+}
+
+export const serverCore = new TipsyServerCore();

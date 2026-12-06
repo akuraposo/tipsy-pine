@@ -1,0 +1,8 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# Do NOT add a catch-all `/* -> /index.html 200` rewrite here.
+# On Netlify, redirect/rewrite rules run BEFORE Netlify Server (`netlify/server/index.ts`),
+# which would swallow `/api/ws`, `/api/health`, `/api/telemetry`, and `/api/gallery`.
+# Tipsy Pine serves `/` and `/?join=CODE` directly from `dist/index.html` on Netlify CDN.

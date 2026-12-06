@@ -1,0 +1,18 @@
+node_modules/
+dist/
+.netlify/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+
+# Internal sprint scratch & audit artifacts
+concepts/
+design/stitch-export/
+AUDIT_REPORT.md
+COMPETITOR_MAP.md
+JUDGE_VERDICT.md
+RUBRIC.md
+CONTRACT.md

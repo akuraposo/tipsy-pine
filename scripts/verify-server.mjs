@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import WebSocket from "ws";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const tsxCli = path.join(rootDir, "node_modules", "tsx", "dist", "cli.mjs");
+const localServerScript = path.join(rootDir, "scripts", "local-server.ts");
+
+const PORT = 18889;
+const BASE_HTTP = `http://127.0.0.1:${PORT}`;
+const BASE_WS = `ws://127.0.0.1:${PORT}/api/ws`;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForHealth(timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${BASE_HTTP}/api/health`);
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch {
+      // retry
+    }
+    await delay(100);
+  }
+  throw new Error("Timed out waiting for local-server /api/health");
+}
+
+function connectWs(query) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${BASE_WS}?${query}`);
+    const messages = [];
+    const listeners = new Set();
+
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString());
+      messages.push(msg);
+      for (const fn of listeners) fn(msg);
+    });
+
+    ws.on("open", () => {
+      resolve({
+        ws,
+        messages,
+        waitFor(predicate, timeoutMs = 4000) {
+          const existing = messages.find(predicate);
+          if (existing) return Promise.resolve(existing);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => {
+              listeners.delete(onMsg);
+              rej(new Error("Timed out waiting for WebSocket message"));
+            }, timeoutMs);
+            function onMsg(msg) {
+              if (predicate(msg)) {
+                clearTimeout(timer);
+                listeners.delete(onMsg);
+                res(msg);
+              }
+            }
+            listeners.add(onMsg);
+          });
+        },
+        send(obj) {
+          ws.send(JSON.stringify(obj));
+        },
+        close() {
+          return new Promise((res) => {
+            if (ws.readyState === WebSocket.CLOSED) return res();
+            ws.once("close", res);
+            ws.close();
+          });
+        },
+      });
+    });
+
+    ws.on("error", reject);
+  });
+}
+
+async function main() {
+  const serverProc = spawn(process.execPath, [tsxCli, localServerScript], {
+    cwd: rootDir,
+    env: { ...process.env, PORT: String(PORT), HOST: "127.0.0.1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stderr = "";
+  serverProc.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  try {
+    // 1. HTTP Health, Telemetry, Gallery
+    const health = await waitForHealth();
+    assert.equal(health.ok, true);
+    assert.equal(health.service, "tipsy-pine-server");
+    assert.equal(health.tickHz, 30);
+    assert.ok(health.activeRooms >= 1, "Expected ATTRACT room active");
+    console.log("✓ GET /api/health", health);
+
+    const telRes = await fetch(`${BASE_HTTP}/api/telemetry`);
+    assert.equal(telRes.status, 200);
+    const telemetry = await telRes.json();
+    assert.equal(telemetry.tickHz, 30);
+    assert.ok(Array.isArray(telemetry.rooms));
+    assert.ok(telemetry.rooms.some((r) => r.code === "ATTRACT"));
+    console.log("✓ GET /api/telemetry (rooms:", telemetry.rooms.length, ")");
+
+    const galRes = await fetch(`${BASE_HTTP}/api/gallery`);
+    assert.equal(galRes.status, 200);
+    const gallery = await galRes.json();
+    assert.ok(Array.isArray(gallery.items));
+    assert.ok(gallery.items.length >= 3, "Expected 3 pre-seeded gallery trees");
+    console.log("✓ GET /api/gallery (seed items:", gallery.items.length, ")");
+
+    // 2. Attract mode 30Hz state stream
+    const attract = await connectWs("mode=attract");
+    const attractWelcome = await attract.waitFor((m) => m.type === "welcome");
+    assert.equal(attractWelcome.roomCode, "ATTRACT");
+    assert.equal(attractWelcome.mode, "attract");
+    await delay(550);
+    const attractStates = attract.messages.filter((m) => m.type === "state");
+    assert.ok(
+      attractStates.length >= 10,
+      `Expected >=10 30Hz state frames in 550ms, got ${attractStates.length}`
+    );
+    for (let i = 1; i < attractStates.length; i++) {
+      assert.ok(
+        attractStates[i].tickSeq > attractStates[i - 1].tickSeq,
+        "Expected strictly monotonic tickSeq"
+      );
+    }
+    await attract.close();
+    console.log(
+      `✓ Attract Mode 30Hz WS stream (${attractStates.length} monotonic ticks in 550ms)`
+    );
+
+    // 3. Host Party Room + Ping/Pong + Start Match
+    const host = await connectWs("mode=host&name=Matt");
+    const hostWelcome = await host.waitFor((m) => m.type === "welcome");
+    assert.equal(hostWelcome.isHost, true);
+    assert.equal(hostWelcome.mode, "party");
+    const roomCode = hostWelcome.roomCode;
+    assert.equal(roomCode.length, 4);
+
+    const pingTs = Date.now();
+    host.send({ type: "ping", clientTs: pingTs });
+    const pong = await host.waitFor((m) => m.type === "pong");
+    assert.equal(pong.clientTs, pingTs);
+    assert.ok(typeof pong.serverTs === "number");
+    console.log(`✓ Party room ${roomCode} hosted + ping/pong RTT verified`);
+
+    host.send({ type: "start_match" });
+    const playingState = await host.waitFor(
+      (m) => m.type === "state" && m.room.phase === "playing"
+    );
+    assert.equal(playingState.room.players.length, 4);
+    console.log("✓ Match started with 1 human + 3 bots");
+
+    // 4. 2nd Player Tab Hot-Swap Join + Atomic Hook Contention
+    const guest = await connectWs(`mode=join&code=${roomCode}&name=Wade`);
+    const guestWelcome = await guest.waitFor((m) => m.type === "welcome");
+    assert.equal(guestWelcome.roomCode, roomCode);
+    assert.equal(guestWelcome.isHost, false);
+
+    const joinedState = await guest.waitFor(
+      (m) =>
+        m.type === "state" &&
+        m.room.players.filter((p) => !p.isBot).length === 2
+    );
+    assert.equal(joinedState.room.players.length, 4);
+    console.log("✓ 2nd player hot-swapped bot seat in active match");
+
+    // Simultaneous double-click contention on hook L1a
+    const hostOffset = host.messages.length;
+    const guestOffset = guest.messages.length;
+    host.send({ type: "place_ornament", slotIndex: 0, hookId: "L1a" });
+    guest.send({ type: "place_ornament", slotIndex: 0, hookId: "L1a" });
+
+    const [hostPlaced, rejectedMsg] = await Promise.all([
+      host.waitFor(
+        (m) =>
+          host.messages.indexOf(m) >= hostOffset &&
+          m.type === "event" &&
+          m.event.kind === "placed" &&
+          m.event.hookId === "L1a"
+      ),
+      Promise.race([
+        host.waitFor(
+          (m) =>
+            host.messages.indexOf(m) >= hostOffset &&
+            m.type === "event" &&
+            m.event.kind === "slot_rejected" &&
+            m.event.hookId === "L1a"
+        ),
+        guest.waitFor(
+          (m) =>
+            guest.messages.indexOf(m) >= guestOffset &&
+            m.type === "event" &&
+            m.event.kind === "slot_rejected" &&
+            m.event.hookId === "L1a"
+        ),
+      ]),
+    ]);
+
+    assert.equal(hostPlaced.event.kind, "placed");
+    assert.equal(rejectedMsg.event.kind, "slot_rejected");
+    assert.equal(rejectedMsg.event.reason, "taken");
+    console.log("✓ Atomic hook contention verified (1 placed, 1 slot_rejected: taken)");
+
+    // Cooldown rejection check on slot 0 for the winner
+    const winnerClient =
+      hostPlaced.event.playerId === hostWelcome.playerId ? host : guest;
+    const prevCount = winnerClient.messages.length;
+    winnerClient.send({ type: "place_ornament", slotIndex: 0, hookId: "R1a" });
+    const cooldownMsg = await winnerClient.waitFor(
+      (m) =>
+        winnerClient.messages.indexOf(m) >= prevCount &&
+        m.type === "event" &&
+        m.event.kind === "slot_rejected" &&
+        m.event.hookId === "R1a"
+    );
+    assert.equal(cooldownMsg.event.reason, "cooldown");
+    console.log("✓ 1.2s tray slot cooldown rejection verified");
+
+    // 5. Reaction broadcast check
+    guest.send({ type: "react", reaction: "nice_save" });
+    const reactMsg = await host.waitFor(
+      (m) => m.type === "event" && m.event.kind === "reaction"
+    );
+    assert.ok(reactMsg.event.text.includes("Nice save"));
+    console.log("✓ Reaction event broadcast verified");
+
+    // 6. Adversarial input hardening: malformed JSON, prototype pollution, non-string name, XSS, ATTRACT guard
+    guest.ws.send("{not-valid-json");
+    guest.send({ type: "set_name", name: { bad: true } });
+    guest.send({ type: "react", reaction: "toString" });
+    guest.send({ type: "place_ornament", slotIndex: 0, hookId: "__proto__" });
+    guest.send({ type: "place_ornament", slotIndex: 0, hookId: "APEX" });
+
+    const xssOffset = guest.messages.length;
+    guest.send({ type: "set_name", name: "<script>alert(1)</script> Astrid" });
+
+    const pingCheckTs = Date.now();
+    guest.send({ type: "ping", clientTs: pingCheckTs });
+    const postFuzzPong = await guest.waitFor(
+      (m) => m.type === "pong" && m.clientTs === pingCheckTs
+    );
+    assert.equal(postFuzzPong.clientTs, pingCheckTs);
+
+    const xssCheckState = await guest.waitFor(
+      (m) =>
+        guest.messages.indexOf(m) >= xssOffset &&
+        m.type === "state" &&
+        m.room.players.some(
+          (p) => p.id === guestWelcome.playerId && p.name !== "Wade"
+        )
+    );
+    const updatedGuest = xssCheckState.room.players.find(
+      (p) => p.id === guestWelcome.playerId
+    );
+    assert.ok(updatedGuest);
+    assert.equal(updatedGuest.name, "scriptalert1scri");
+    assert.ok(!/[<>"'&]/.test(updatedGuest.name));
+    console.log("✓ Adversarial WS fuzzing & XSS name sanitization verified:", updatedGuest.name);
+
+    const attractHijack = await connectWs("mode=join&code=ATTRACT&name=Hijacker");
+    const hijackWelcome = await attractHijack.waitFor((m) => m.type === "welcome");
+    assert.notEqual(hijackWelcome.roomCode, "ATTRACT");
+    await attractHijack.close();
+    console.log("✓ ATTRACT room join-hijack guard verified (routed to", hijackWelcome.roomCode + ")");
+
+    await Promise.all([host.close(), guest.close()]);
+
+    // 7. Reconnect with sessionToken + ZZZZ non-existent code + stale token guard + 2-human bot color uniqueness
+    const reconnectToken = "verify-token-1012-reattach";
+    const solo1 = await connectWs(`mode=solo&name=Tester&token=${reconnectToken}`);
+    const solo1Welcome = await solo1.waitFor((m) => m.type === "welcome");
+    assert.equal(solo1Welcome.mode, "solo");
+    assert.equal(solo1Welcome.isHost, true);
+    await solo1.close();
+
+    const soloReattach = await connectWs(
+      `mode=join&code=${solo1Welcome.roomCode}&name=Tester&token=${reconnectToken}`
+    );
+    const reattachWelcome = await soloReattach.waitFor((m) => m.type === "welcome");
+    assert.equal(reattachWelcome.roomCode, solo1Welcome.roomCode);
+    assert.equal(reattachWelcome.playerId, solo1Welcome.playerId);
+    assert.equal(reattachWelcome.mode, "solo");
+    assert.equal(reattachWelcome.isHost, true);
+    await soloReattach.close();
+    console.log("✓ 1012/reconnect sessionToken re-attachment verified");
+
+    // Switching back to attract clears stale token mapping; invalid code doesn't teleport back to old solo room
+    const backAttract = await connectWs(`mode=attract&token=${reconnectToken}`);
+    await backAttract.waitFor((m) => m.type === "welcome");
+    await backAttract.close();
+
+    const invalidJoin = await connectWs(`mode=join&code=---&name=Tester&token=${reconnectToken}`);
+    const invalidJoinWelcome = await invalidJoin.waitFor((m) => m.type === "welcome");
+    assert.notEqual(invalidJoinWelcome.roomCode, solo1Welcome.roomCode);
+    assert.notEqual(invalidJoinWelcome.roomCode, "ATTRACT");
+    await invalidJoin.close();
+
+    // Non-existent 4-letter code (ZZZZ) creates a clean party lobby with host
+    const zzzzHost = await connectWs("mode=join&code=ZZZZ&name=Ada");
+    const zzzzWelcome = await zzzzHost.waitFor((m) => m.type === "welcome");
+    assert.equal(zzzzWelcome.roomCode, "ZZZZ");
+    assert.equal(zzzzWelcome.mode, "party");
+    assert.equal(zzzzWelcome.isHost, true);
+
+    const zzzzGuest = await connectWs("mode=join&code=ZZZZ&name=Linus");
+    await zzzzGuest.waitFor((m) => m.type === "welcome");
+    zzzzHost.send({ type: "start_match" });
+    const zzzzPlaying = await zzzzHost.waitFor(
+      (m) => m.type === "state" && m.room.phase === "playing" && m.room.players.length === 4
+    );
+    const playerColors = new Set(zzzzPlaying.room.players.map((p) => p.color));
+    assert.equal(playerColors.size, 4, "Expected 4 unique mitten colors across humans + bots");
+    await Promise.all([zzzzHost.close(), zzzzGuest.close()]);
+    console.log("✓ ZZZZ room creation, stale-token guard & 4-player color uniqueness verified");
+
+    // 8. Direct @netlify/server entrypoint smoke test (netlify/server/index.ts)
+    await new Promise((resolve, reject) => {
+      const checkCode = [
+        'import assert from "node:assert/strict";',
+        'import handler, { config } from "./netlify/server/index.ts";',
+        'import { serverCore } from "./netlify/server/rooms.ts";',
+        '(async () => {',
+        '  assert.deepEqual(config.path, ["/api/*"]);',
+        '  assert.equal(config.scale?.max, 1);',
+        '  const healthRes = await handler(new Request("http://localhost/api/health"), {});',
+        '  assert.equal(healthRes.status, 200);',
+        '  const healthJson = await healthRes.json();',
+        '  assert.equal(healthJson.ok, true);',
+        '  const telRes = await handler(new Request("http://localhost/api/telemetry"), {});',
+        '  assert.equal(telRes.status, 200);',
+        '  const galRes = await handler(new Request("http://localhost/api/gallery"), {});',
+        '  assert.equal(galRes.status, 200);',
+        '  const wsHttpRes = await handler(new Request("http://localhost/api/ws"), {});',
+        '  assert.equal(wsHttpRes.status, 426);',
+        '  serverCore.stop();',
+        '  console.log("✓ Direct netlify/server/index.ts handler & config verified");',
+        '})().catch((err) => { console.error(err); process.exit(1); });',
+      ].join("\n");
+
+      const proc = spawn(process.execPath, [tsxCli, "--eval", checkCode], {
+        cwd: rootDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      proc.stdout.on("data", (d) => (out += d.toString()));
+      proc.stderr.on("data", (d) => (err += d.toString()));
+      proc.on("close", (code) => {
+        if (out.trim()) process.stdout.write(out);
+        if (code === 0) resolve();
+        else reject(new Error(`Direct handler check failed (${code}): ${err}`));
+      });
+    });
+
+    console.log("\nALL SERVER CHECKS PASSED!");
+  } finally {
+    serverProc.kill("SIGTERM");
+    await delay(200);
+    if (serverProc.exitCode === null) {
+      serverProc.kill("SIGKILL");
+    }
+    if (stderr.trim()) {
+      console.error("Server stderr:", stderr);
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error("Verification failed:", err);
+  process.exit(1);
+});

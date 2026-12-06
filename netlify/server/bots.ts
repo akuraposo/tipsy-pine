@@ -1,0 +1,314 @@
+import {
+  BOT_PROFILES,
+  BRANCH_HOOKS,
+  HOOK_MAP,
+  ORNAMENTS,
+  REACTION_LABELS,
+} from "../../shared/constants.ts";
+import type {
+  BranchHook,
+  HungOrnament,
+  PlayerState,
+  ReactionId,
+  TrayOrnamentId,
+} from "../../shared/types.ts";
+import { predictTiltDelta } from "./physics.ts";
+
+export interface BotMemory {
+  nextActionAtMs: number;
+  targetX: number;
+  targetY: number;
+  pendingHookId: string | null;
+  pendingSlotIndex: number | null;
+  lastReactionAtMs: number;
+}
+
+export interface BotAction {
+  type: "place";
+  playerId: string;
+  slotIndex: number;
+  hookId: string;
+}
+
+export interface BotReactionAction {
+  type: "react";
+  playerId: string;
+  reaction: ReactionId;
+}
+
+export function createBotMemory(nowMs: number, index: number): BotMemory {
+  return {
+    nextActionAtMs: nowMs + 900 + index * 550,
+    targetX: (index - 1) * 0.45,
+    targetY: 0.45,
+    pendingHookId: null,
+    pendingSlotIndex: null,
+    lastReactionAtMs: nowMs,
+  };
+}
+
+function chooseBotMove(
+  bot: PlayerState,
+  hooks: Record<string, HungOrnament>,
+  angleDeg: number,
+  angularVelDeg: number,
+  windTorque: number,
+  topperUnlocked: boolean,
+  topperClaimed: boolean
+): { slotIndex: number; hookId: string } | null {
+  const absAngle = Math.abs(angleDeg);
+  const effectiveTilt = angleDeg + angularVelDeg * 0.16;
+  const absEffective = Math.abs(effectiveTilt);
+
+  // Crown Hunter & opportunistic bots race for APEX topper during Solstice Rush (unless tree is dangerously tilted)
+  if (
+    topperUnlocked &&
+    !topperClaimed &&
+    !bot.topperUsed &&
+    !hooks["APEX"] &&
+    absAngle < 22 &&
+    (bot.botPersona === "crown_hunter" || Math.random() < 0.45)
+  ) {
+    return { slotIndex: -1, hookId: "APEX" };
+  }
+
+  const availableHooks = BRANCH_HOOKS.filter(
+    (h) => !h.apexOnly && !hooks[h.id]
+  );
+  if (availableHooks.length === 0) return null;
+
+  // Before T-15s Solstice Rush, conserve hooks so the 2x finale stays open & dramatic
+  if (!topperUnlocked && availableHooks.length <= 6 && absAngle <= 15 && absEffective <= 17) {
+    if (
+      bot.botPersona !== "chaos_gremlin" ||
+      availableHooks.length <= 4 ||
+      Math.random() < 0.72
+    ) {
+      return null;
+    }
+  }
+
+  const readySlots = bot.tray
+    .map((slot, idx) => ({ slot, idx }))
+    .filter(
+      (item): item is { slot: { slotIndex: number; ornamentId: TrayOrnamentId; refillAtMs: null }; idx: number } =>
+        item.slot.ornamentId !== null && item.slot.refillAtMs === null
+    );
+  if (readySlots.length === 0) return null;
+
+  const persona = bot.botPersona ?? "balancer";
+  const angleLeanSign = angleDeg >= 0 ? 1 : -1;
+  const effLeanSign = effectiveTilt >= 0 ? 1 : -1;
+
+  // When |theta| > 18°, all bots visibly counter-balance; if no opposite hook is open, hold instead of suiciding
+  if (absAngle > 18) {
+    const hasCounterHook = availableHooks.some((h) => h.side === -angleLeanSign);
+    if (!hasCounterHook) {
+      return null;
+    }
+  }
+
+  interface Candidate {
+    slotIndex: number;
+    hook: BranchHook;
+    score: number;
+  }
+
+  const candidates: Candidate[] = [];
+
+  for (const { idx, slot } of readySlots) {
+    const orn = ORNAMENTS[slot.ornamentId];
+    for (const hook of availableHooks) {
+      const delta = predictTiltDelta(
+        hooks,
+        angleDeg,
+        slot.ornamentId,
+        hook.id,
+        windTorque
+      );
+      const predictedAbs = Math.abs(angleDeg + delta);
+      const predictedEffAbs = Math.abs(effectiveTilt + delta * 1.12);
+
+      let utility = orn.basePoints * hook.multiplier;
+
+      if (absAngle > 18) {
+        // Emergency counterweight instinct for every bot (even Bramble!)
+        if (hook.side === -angleLeanSign) {
+          utility += 520 + (absAngle - predictedAbs) * 32;
+        } else {
+          utility -= 1800;
+        }
+        if (predictedEffAbs >= 28) {
+          utility -= 1200;
+        }
+      } else if (persona === "balancer") {
+        // Strongly reward reducing |angleDeg| and penalize dangerous tilts
+        const improvement = absAngle - predictedAbs;
+        utility += improvement * 24;
+        if (absEffective > 6 && hook.side === -effLeanSign) {
+          utility += 130;
+        }
+        if (predictedEffAbs >= 19) {
+          utility -= 450;
+        }
+        if (predictedEffAbs >= 25) {
+          utility -= 1200;
+        }
+      } else if (persona === "crown_hunter") {
+        // Loves Tier 3 & Tier 4 multipliers, turns greedy during Solstice 2x Rush
+        utility += hook.tier * 55;
+        if (topperUnlocked) {
+          utility += orn.basePoints * hook.multiplier * 0.65;
+        }
+        if (absAngle > 12 && hook.side === -angleLeanSign) {
+          utility += 95;
+        }
+        if (predictedEffAbs >= (topperUnlocked ? 28.5 : 23)) {
+          utility -= 600;
+        }
+      } else {
+        // chaos_gremlin: loves Nutcrackers & dramatic swings when safe, respects >18° danger
+        if (slot.ornamentId === "nutcracker") utility += 130;
+        if (topperUnlocked && orn.weightGrams >= 55) utility += 115;
+        if (absAngle <= 14 && hook.side === angleLeanSign) {
+          utility += 85;
+        }
+        if (predictedEffAbs >= (topperUnlocked ? 29.5 : 24.5)) {
+          utility -= 520;
+        }
+      }
+
+      // Slight jitter for organic variety
+      utility += Math.random() * 20;
+      candidates.push({ slotIndex: idx, hook, score: utility });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  if (!best) return null;
+
+  return { slotIndex: best.slotIndex, hookId: best.hook.id };
+}
+
+export function stepBots(
+  players: PlayerState[],
+  botMemories: Map<string, BotMemory>,
+  hooks: Record<string, HungOrnament>,
+  angleDeg: number,
+  windTorque: number,
+  topperUnlocked: boolean,
+  topperClaimed: boolean,
+  nowMs: number,
+  dtSec: number,
+  angularVelDeg = 0
+): { placements: BotAction[]; reactions: BotReactionAction[] } {
+  const placements: BotAction[] = [];
+  const reactions: BotReactionAction[] = [];
+  const absAngle = Math.abs(angleDeg);
+  const leanSign = angleDeg >= 0 ? 1 : -1;
+
+  for (const player of players) {
+    if (!player.isBot) continue;
+
+    let mem = botMemories.get(player.id);
+    if (!mem) {
+      mem = createBotMemory(nowMs, 0);
+      botMemories.set(player.id, mem);
+    }
+
+    // Smoothly interpolate bot mitten cursor toward its target
+    const lerpFactor = Math.min(1, dtSec * 6.5);
+    player.cursorX += (mem.targetX - player.cursorX) * lerpFactor;
+    player.cursorY += (mem.targetY - player.cursorY) * lerpFactor;
+
+    // Occasional organic table-talk reaction in tense moments
+    if (nowMs - mem.lastReactionAtMs > 9000) {
+      if (absAngle >= 20 && Math.random() < 0.04) {
+        mem.lastReactionAtMs = nowMs;
+        const r: ReactionId =
+          player.botPersona === "chaos_gremlin" ? "timber" : "too_heavy";
+        reactions.push({ type: "react", playerId: player.id, reaction: r });
+      }
+    }
+
+    // Cancel stale queued move if hook was taken mid-glide or tree swings >18° into the lean
+    if (mem.pendingHookId !== null) {
+      const hookTaken =
+        Boolean(hooks[mem.pendingHookId]) ||
+        (mem.pendingHookId === "APEX" && (topperClaimed || !topperUnlocked));
+      const queuedHook = Object.hasOwn(HOOK_MAP, mem.pendingHookId)
+        ? HOOK_MAP[mem.pendingHookId]
+        : undefined;
+      const unsafeLean =
+        absAngle > 18 &&
+        (!queuedHook || queuedHook.side === leanSign || queuedHook.apexOnly);
+      if (hookTaken || unsafeLean) {
+        mem.pendingHookId = null;
+        mem.pendingSlotIndex = null;
+        player.selectedSlot = null;
+      }
+    }
+
+    // Plan next move ~450ms ahead so cursor glides visibly to the hook before hanging!
+    if (
+      mem.pendingHookId === null &&
+      nowMs >= mem.nextActionAtMs - 450
+    ) {
+      const move = chooseBotMove(
+        player,
+        hooks,
+        angleDeg,
+        angularVelDeg,
+        windTorque,
+        topperUnlocked,
+        topperClaimed
+      );
+      if (move) {
+        const targetHook = BRANCH_HOOKS.find((h) => h.id === move.hookId);
+        if (targetHook) {
+          mem.pendingHookId = move.hookId;
+          mem.pendingSlotIndex = move.slotIndex;
+          mem.targetX = targetHook.x;
+          mem.targetY = targetHook.y;
+          player.selectedSlot = move.slotIndex >= 0 ? move.slotIndex : null;
+        }
+      }
+    }
+
+    // Execute placement when timer hits
+    if (nowMs >= mem.nextActionAtMs) {
+      const profile =
+        BOT_PROFILES.find((b) => b.persona === player.botPersona) ??
+        BOT_PROFILES[0];
+      const speedScale = topperUnlocked ? 0.65 : absAngle > 18 ? 0.72 : 1;
+      const interval =
+        (profile.minIntervalMs +
+          Math.random() * (profile.maxIntervalMs - profile.minIntervalMs)) *
+        speedScale;
+      mem.nextActionAtMs = nowMs + interval;
+
+      if (mem.pendingHookId !== null && mem.pendingSlotIndex !== null) {
+        placements.push({
+          type: "place",
+          playerId: player.id,
+          slotIndex: mem.pendingSlotIndex,
+          hookId: mem.pendingHookId,
+        });
+        mem.pendingHookId = null;
+        mem.pendingSlotIndex = null;
+        player.selectedSlot = null;
+      } else {
+        // Gentle idle hover
+        mem.targetX = (Math.random() - 0.5) * 1.1;
+        mem.targetY = 0.25 + Math.random() * 0.55;
+      }
+    }
+  }
+
+  return { placements, reactions };
+}
+
+export function getBotReactionText(reaction: ReactionId): string {
+  return REACTION_LABELS[reaction];
+}
