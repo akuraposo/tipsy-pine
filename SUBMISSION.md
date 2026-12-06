@@ -29,9 +29,10 @@ Netlify Server
 netlify/server/index.ts runs on @netlify/server v0.1.6 (scale: { max: 1 }, upgradeWebSocket, getWebSockets, onStart, onHealthCheck, and onShutdown code 1012 0ms reconnect) to host 30Hz WebSocket rooms with server-authoritative torque physics, atomic 19-hook locking, in-process bots, and an in-memory Polaroid gallery.
 ```
 
-### Links (fill on deploy)
-- Live Netlify URL: `<INSERT_PRODUCTION_NETLIFY_URL>`
-- Public GitHub repo: `<INSERT_PUBLIC_GITHUB_REPO_URL>`
+### Links
+- Live Netlify URL: `https://tipsy-pine-game.netlify.app`
+- Public GitHub repo: `https://github.com/akuraposo/tipsy-pine`
+- Netlify team slug: `akuraposo`
 
 ## Judge quick-start (under 30 seconds)
 
