@@ -411,6 +411,71 @@ async function main() {
     await Promise.all([colorHost.close(), colorGuest.close()]);
     console.log("✓ room_not_found (4004) on invalid/unknown codes & 4-player color uniqueness verified");
 
+    // 7a-2. 1012 Server-Restart Recovery (party & solo) + Party Lobby Host-Disconnect Failover + Lobby 1Hz Throttle + Bot Name Collision
+    const recPartyToken = "recover-party-token-123456";
+    const recParty = await connectWs(
+      `mode=join&code=REC99&recover=1&origMode=party&name=RecoverHost&token=${recPartyToken}`
+    );
+    const recPartyWelcome = await recParty.waitFor((m) => m.type === "welcome");
+    assert.equal(recPartyWelcome.roomCode, "REC99");
+    assert.equal(recPartyWelcome.mode, "party");
+    assert.equal(recPartyWelcome.isHost, true);
+    const recPartyInitState = await recParty.waitFor((m) => m.type === "state");
+    assert.equal(recPartyInitState.room.phase, "lobby");
+
+    // Verify static lobby room throttles broadcasts (not 30Hz spam)
+    const lobbyMsgCountBefore = recParty.messages.filter((m) => m.type === "state").length;
+    await delay(450);
+    const lobbyMsgCountAfter = recParty.messages.filter((m) => m.type === "state").length;
+    assert.ok(
+      lobbyMsgCountAfter - lobbyMsgCountBefore <= 2,
+      `Expected throttled lobby state frames (<=2 in 450ms), got ${lobbyMsgCountAfter - lobbyMsgCountBefore}`
+    );
+
+    // Connect a Guest to REC99, then disconnect Host -> Guest immediately promoted to Host!
+    const failoverGuest = await connectWs("mode=join&code=REC99&name=Ingrid");
+    const fgWelcome = await failoverGuest.waitFor((m) => m.type === "welcome");
+    assert.equal(fgWelcome.roomCode, "REC99");
+    assert.equal(fgWelcome.isHost, false);
+
+    const fgStateOffset = failoverGuest.messages.length;
+    await recParty.close();
+    const promotedState = await failoverGuest.waitFor(
+      (m) =>
+        failoverGuest.messages.indexOf(m) >= fgStateOffset &&
+        m.type === "state" &&
+        m.room.players.some((p) => p.id === fgWelcome.playerId && p.isHost === true)
+    );
+    const origHostPlayer = promotedState.room.players.find(
+      (p) => p.id === recPartyWelcome.playerId
+    );
+    assert.equal(origHostPlayer?.isHost, false, "Disconnected host must lose isHost");
+
+    // Promoted guest (named "Ingrid") starts match -> still spawns full 4 players with disambiguated bot name!
+    failoverGuest.send({ type: "start_match" });
+    const failoverPlaying = await failoverGuest.waitFor(
+      (m) => m.type === "state" && m.room.phase === "playing"
+    );
+    assert.equal(failoverPlaying.room.players.length, 4, "Expected 4 players even when human is named Ingrid");
+    const uniqueNames = new Set(failoverPlaying.room.players.map((p) => p.name));
+    assert.equal(uniqueNames.size, 4, "Expected 4 unique player/bot names");
+    await failoverGuest.close();
+
+    // Solo 1012 recovery check
+    const recSolo = await connectWs(
+      "mode=join&code=SREC1&recover=1&origMode=solo&name=SoloRecover&token=recover-solo-token-123456"
+    );
+    const recSoloWelcome = await recSolo.waitFor((m) => m.type === "welcome");
+    assert.equal(recSoloWelcome.roomCode, "SREC1");
+    assert.equal(recSoloWelcome.mode, "solo");
+    assert.equal(recSoloWelcome.isHost, true);
+    const recSoloState = await recSolo.waitFor((m) => m.type === "state");
+    assert.equal(recSoloState.room.phase, "playing");
+    assert.equal(recSoloState.room.players.length, 4);
+    assert.equal(recSoloState.room.players.filter((p) => p.isBot).length, 3);
+    await recSolo.close();
+    console.log("✓ 1012 restart recovery (REC99/SREC1), Party Lobby host failover, 1Hz lobby throttle & Ingrid collision verified");
+
     // 7b. MAX_ROOMS = 60 capacity cap + 0-human eviction + 1013 close code
     const telBeforeCap = await (await fetch(`${BASE_HTTP}/api/telemetry`)).json();
     const roomsNeededToCap = Math.max(0, 60 - telBeforeCap.activeRooms);
@@ -470,12 +535,13 @@ async function main() {
     await Promise.all(capSockets.slice(1).map((c) => c.close()));
     console.log("✓ MAX_ROOMS=60 cap (1013 Server at capacity) & 0-human eviction verified");
 
-    // 8. Direct @netlify/server entrypoint smoke test (netlify/server/index.ts)
+    // 8. Direct @netlify/server entrypoint smoke test (netlify/server/index.ts) + Origin CSWSH 403 + predictTiltDelta sanity
     await new Promise((resolve, reject) => {
       const checkCode = [
         'import assert from "node:assert/strict";',
-        'import handler, { config } from "./netlify/server/index.ts";',
+        'import handler, { config, isAllowedWsOrigin } from "./netlify/server/index.ts";',
         'import { serverCore } from "./netlify/server/rooms.ts";',
+        'import { predictTiltDelta } from "./shared/physicsMath.ts";',
         '(async () => {',
         '  assert.deepEqual(config.path, ["/api/*"]);',
         '  assert.equal(config.scale?.max, 1);',
@@ -489,8 +555,22 @@ async function main() {
         '  assert.equal(galRes.status, 200);',
         '  const wsHttpRes = await handler(new Request("http://localhost/api/ws"), {});',
         '  assert.equal(wsHttpRes.status, 426);',
+        '  // Origin CSWSH 403 rejection check',
+        '  const evilWsRes = await handler(new Request("http://localhost/api/ws", {',
+        '    headers: { upgrade: "websocket", origin: "https://evil-attacker.example" }',
+        '  }), {});',
+        '  assert.equal(evilWsRes.status, 403);',
+        '  assert.equal(isAllowedWsOrigin(new Request("http://localhost/api/ws", { headers: { origin: "https://preview-1--tipsy-pine.netlify.app" } }), new URL("http://localhost/api/ws")), true);',
+        '  assert.equal(isAllowedWsOrigin(new Request("http://localhost/api/ws", { headers: { origin: "http://127.0.0.1:5173" } }), new URL("http://localhost/api/ws")), true);',
+        '  assert.equal(isAllowedWsOrigin(new Request("http://localhost/api/ws", { headers: { origin: "https://evil-attacker.example" } }), new URL("http://localhost/api/ws")), false);',
+        '  // predictTiltDelta sanity check',
+        '  const rightDelta = predictTiltDelta({}, 0, "nutcracker", "R1c", 0);',
+        '  const leftDelta = predictTiltDelta({}, 0, "nutcracker", "L1a", 0);',
+        '  assert.ok(rightDelta > 0, `Expected positive delta on R1c, got ${rightDelta}`);',
+        '  assert.ok(leftDelta < 0, `Expected negative delta on L1a, got ${leftDelta}`);',
+        '  assert.equal(predictTiltDelta({}, 0, "paper_star", "NONEXISTENT", 0), 0);',
         '  serverCore.stop();',
-        '  console.log("✓ Direct netlify/server/index.ts handler & config verified");',
+        '  console.log("✓ Direct netlify/server/index.ts handler, Origin CSWSH 403 & predictTiltDelta verified");',
         '})().catch((err) => { console.error(err); process.exit(1); });',
       ].join("\n");
 

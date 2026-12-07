@@ -116,7 +116,7 @@ export function TopBar({
   const canOpenSecondTab = Boolean(roomCode && roomCode !== "ATTRACT");
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-[#17302A]/14 bg-[#F6F1E7]/95 px-2.5 sm:gap-2 sm:px-4 xl:px-5">
+    <header className="relative z-40 flex h-14 w-full max-w-full shrink-0 items-center justify-between gap-1.5 overflow-hidden border-b border-[#17302A]/14 bg-[#F6F1E7]/95 px-2.5 sm:gap-2 sm:px-4 xl:px-5">
       {/* Left: Brand Mark */}
       <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
         <button

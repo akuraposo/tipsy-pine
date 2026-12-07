@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import { BRANCH_HOOKS, HOOK_MAP } from "../../shared/constants.ts";
+import { BRANCH_HOOKS, DANGER_ZONE_DEG, HOOK_MAP } from "../../shared/constants.ts";
+import { predictTiltDelta } from "../../shared/physicsMath.ts";
 import type {
   OrnamentId,
   RoomSnapshot,
@@ -30,7 +31,8 @@ interface TreeCanvasProps {
   dragging: DraggingOrnament | null;
   interactive: boolean;
   attractOffsetRight?: boolean;
-  lastEvent: EventEnvelope | null;
+  lastEvent?: EventEnvelope | null;
+  recentEvents?: EventEnvelope[];
   onHookClick: (hookId: string) => void;
   onCursorMove: (normX: number, normY: number) => void;
   onDragDropHook?: (slotIndex: number, hookId: string) => void;
@@ -82,7 +84,8 @@ export function TreeCanvas({
   dragging,
   interactive,
   attractOffsetRight = false,
-  lastEvent,
+  lastEvent = null,
+  recentEvents,
   onHookClick,
   onCursorMove,
   onDragDropHook,
@@ -117,6 +120,7 @@ export function TreeCanvas({
   const rejectedHookFlashRef = useRef<{ hookId: string; until: number } | null>(null);
   const smoothCursorsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const popupIdRef = useRef<number>(1);
+  const lastProcessedEventIdRef = useRef<number>(0);
   const onDragDropHookRef = useRef(onDragDropHook);
   const prevRoomKeyRef = useRef<string | null>(null);
 
@@ -230,102 +234,114 @@ export function TreeCanvas({
     return () => window.removeEventListener("pointerup", onUp);
   }, [isDragging]);
 
-  // React to discrete server GameEvents for canvas FX
+  // React to discrete server GameEvents for canvas FX (drains recentEvents queue so React 19 batching never drops simultaneous shatters)
   useEffect(() => {
-    if (!lastEvent) return;
-    const ev = lastEvent.event;
+    const batch =
+      recentEvents && recentEvents.length > 0
+        ? recentEvents
+        : lastEvent
+          ? [lastEvent]
+          : [];
+    if (batch.length === 0) return;
+
     const now = performance.now();
     const geom = geomRef.current;
     const angle = smoothAngleRef.current;
 
-    if (ev.kind === "placed") {
-      const hook = HOOK_MAP[ev.hookId];
-      if (hook) {
-        const pos = treeToCanvas(hook.x, hook.y, geom, angle);
-        popupsRef.current.push({
-          id: popupIdRef.current++,
-          x: pos.x,
-          y: pos.y - 12,
-          text: `+${ev.pointsAwarded}★`,
-          subtext: ev.isSolstice2x ? "2× RUSH!" : undefined,
-          color: ev.isSolstice2x ? "#C89B3C" : "#17302A",
-          createdAt: now,
-          durationMs: 1150,
-        });
-      }
-    } else if (ev.kind === "shatter") {
-      const hook = HOOK_MAP[ev.hookId];
-      if (hook) {
-        const pos = treeToCanvas(hook.x, hook.y, geom, angle);
-        popupsRef.current.push({
-          id: popupIdRef.current++,
-          x: pos.x,
-          y: pos.y - 10,
-          text: `SHATTER! -${ev.pointsLost}`,
-          color: "#C84630",
-          createdAt: now,
-          durationMs: 1350,
-        });
-        const colors = ["#C84630", "#FCF9F2", "#C89B3C", "#F3E6C4"];
-        for (let i = 0; i < 16; i++) {
-          const a = (Math.PI * 2 * i) / 16 + Math.random() * 0.4;
-          const speed = 55 + Math.random() * 145;
-          particlesRef.current.push({
+    for (const envelope of batch) {
+      if (envelope.id <= lastProcessedEventIdRef.current) continue;
+      lastProcessedEventIdRef.current = envelope.id;
+      const ev = envelope.event;
+
+      if (ev.kind === "placed") {
+        const hook = HOOK_MAP[ev.hookId];
+        if (hook) {
+          const pos = treeToCanvas(hook.x, hook.y, geom, angle);
+          popupsRef.current.push({
+            id: popupIdRef.current++,
             x: pos.x,
-            y: pos.y + 12,
-            vx: Math.cos(a) * speed,
-            vy: Math.sin(a) * speed - 45,
-            size: 3 + Math.random() * 4.5,
-            rot: Math.random() * Math.PI,
-            vrot: (Math.random() - 0.5) * 8,
-            color: colors[i % colors.length],
+            y: pos.y - 12,
+            text: `+${ev.pointsAwarded}★`,
+            subtext: ev.isSolstice2x ? "2× RUSH!" : undefined,
+            color: ev.isSolstice2x ? "#C89B3C" : "#17302A",
             createdAt: now,
+            durationMs: 1150,
           });
         }
-      }
-    } else if (ev.kind === "slot_rejected") {
-      rejectedHookFlashRef.current = { hookId: ev.hookId, until: now + 450 };
-      const hook = HOOK_MAP[ev.hookId];
-      if (hook) {
-        const pos = treeToCanvas(hook.x, hook.y, geom, angle);
-        const msg =
-          ev.reason === "taken"
-            ? "TAKEN!"
-            : ev.reason === "cooldown"
-              ? "REFILLING"
-              : "LOCKED";
-        popupsRef.current.push({
+      } else if (ev.kind === "shatter") {
+        const hook = HOOK_MAP[ev.hookId];
+        if (hook) {
+          const pos = treeToCanvas(hook.x, hook.y, geom, angle);
+          popupsRef.current.push({
+            id: popupIdRef.current++,
+            x: pos.x,
+            y: pos.y - 10,
+            text: `SHATTER! -${ev.pointsLost}`,
+            color: "#C84630",
+            createdAt: now,
+            durationMs: 1350,
+          });
+          const colors = ["#C84630", "#FCF9F2", "#C89B3C", "#F3E6C4"];
+          for (let i = 0; i < 16; i++) {
+            const a = (Math.PI * 2 * i) / 16 + Math.random() * 0.4;
+            const speed = 55 + Math.random() * 145;
+            particlesRef.current.push({
+              x: pos.x,
+              y: pos.y + 12,
+              vx: Math.cos(a) * speed,
+              vy: Math.sin(a) * speed - 45,
+              size: 3 + Math.random() * 4.5,
+              rot: Math.random() * Math.PI,
+              vrot: (Math.random() - 0.5) * 8,
+              color: colors[i % colors.length],
+              createdAt: now,
+            });
+          }
+        }
+      } else if (ev.kind === "slot_rejected") {
+        rejectedHookFlashRef.current = { hookId: ev.hookId, until: now + 450 };
+        const hook = HOOK_MAP[ev.hookId];
+        if (hook) {
+          const pos = treeToCanvas(hook.x, hook.y, geom, angle);
+          const msg =
+            ev.reason === "taken"
+              ? "TAKEN!"
+              : ev.reason === "cooldown"
+                ? "REFILLING"
+                : "LOCKED";
+          popupsRef.current.push({
+            id: popupIdRef.current++,
+            x: pos.x,
+            y: pos.y - 8,
+            text: msg,
+            color: "#C84630",
+            createdAt: now,
+            durationMs: 750,
+          });
+        }
+      } else if (ev.kind === "hazard" && ev.hazard === "barnaby_cat") {
+        barnabyRef.current = {
+          startedAt: now,
+          activeUntil: now + 2600,
+          direction: ev.direction ?? 1,
+        };
+      } else if (ev.kind === "reaction") {
+        // Strip stock OS color emojis so canvas stays 100% Nordic editorial vector/type
+        const cleanText = ev.text
+          .replace(/(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{2604}\u{2606}-\u{27BF}]|\uFE0F)/gu, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        reactionsRef.current.push({
           id: popupIdRef.current++,
-          x: pos.x,
-          y: pos.y - 8,
-          text: msg,
-          color: "#C84630",
+          playerId: ev.playerId,
+          normX: ev.x,
+          normY: ev.y,
+          text: cleanText || "Timber!",
           createdAt: now,
-          durationMs: 750,
         });
       }
-    } else if (ev.kind === "hazard" && ev.hazard === "barnaby_cat") {
-      barnabyRef.current = {
-        startedAt: now,
-        activeUntil: now + 2600,
-        direction: ev.direction ?? 1,
-      };
-    } else if (ev.kind === "reaction") {
-      // Strip stock OS color emojis so canvas stays 100% Nordic editorial vector/type
-      const cleanText = ev.text
-        .replace(/(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{2604}\u{2606}-\u{27BF}]|\uFE0F)/gu, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      reactionsRef.current.push({
-        id: popupIdRef.current++,
-        playerId: ev.playerId,
-        normX: ev.x,
-        normY: ev.y,
-        text: cleanText || "Timber!",
-        createdAt: now,
-      });
     }
-  }, [lastEvent]);
+  }, [recentEvents, lastEvent]);
 
   // High-DPI ResizeObserver + 60fps render loop
   useEffect(() => {
@@ -337,8 +353,8 @@ export function TreeCanvas({
     let cssH = container.clientHeight || 520;
 
     const resize = () => {
-      cssW = Math.max(280, container.clientWidth);
-      cssH = Math.max(260, container.clientHeight);
+      cssW = Math.max(200, container.clientWidth);
+      cssH = Math.max(220, container.clientHeight);
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.floor(cssW * dpr);
       canvas.height = Math.floor(cssH * dpr);
@@ -541,12 +557,38 @@ export function TreeCanvas({
         ctx.fillStyle = "#17302A";
         ctx.fill();
 
-        // Tier multiplier badge on hover or Apex unlock
+        // Tier multiplier + live equilibrium tilt-delta preview badge on hover or Apex unlock
         if (
-          (isHovered && hasSelection) ||
+          (isHovered && hasSelection && canPlaceHere) ||
+          (isHovered && isApex && canClaimTopper && interactiveRef.current) ||
           (isApex && canClaimTopper)
         ) {
-          const badge = isApex ? "APEX +200★" : `${hook.multiplier}×`;
+          const previewOrnId: OrnamentId | null = isApex
+            ? canClaimTopper
+              ? "topper"
+              : null
+            : (draggingRef.current?.ornamentId ?? selectedOrnRef.current);
+
+          let badge = isApex ? "APEX +200★" : `${hook.multiplier}×`;
+          let willDanger = false;
+
+          if (isHovered && previewOrnId && currentRoom) {
+            const rawDelta = predictTiltDelta(
+              hooksState,
+              currentRoom.physics.angleDeg,
+              previewOrnId,
+              hook.id,
+              currentRoom.physics.windTorque
+            );
+            const delta = Math.abs(rawDelta) < 0.05 ? 0 : rawDelta;
+            const signedDelta = `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}°`;
+            willDanger =
+              Math.abs(currentRoom.physics.angleDeg + rawDelta) >= DANGER_ZONE_DEG;
+            badge = isApex
+              ? `APEX +200★ · ${signedDelta}`
+              : `${hook.multiplier}× · ${signedDelta}`;
+          }
+
           ctx.font = '700 10px "JetBrains Mono", monospace';
           const tw = ctx.measureText(badge).width;
           const bw = tw + 12;
@@ -555,14 +597,22 @@ export function TreeCanvas({
           const by = Math.max(6, pos.y - (isApex ? 30 : 26));
           ctx.beginPath();
           ctx.roundRect(bx, by, bw, bh, 9);
-          ctx.fillStyle = isApex ? "#C89B3C" : "#17302A";
+          ctx.fillStyle = willDanger
+            ? "#C84630"
+            : isApex
+              ? "#C89B3C"
+              : "#17302A";
           ctx.fill();
-          if (isApex) {
+          if (isApex && !willDanger) {
             ctx.lineWidth = 1.2;
             ctx.strokeStyle = "#17302A";
             ctx.stroke();
           }
-          ctx.fillStyle = isApex ? "#17302A" : "#FCF9F2";
+          ctx.fillStyle = willDanger
+            ? "#FCF9F2"
+            : isApex
+              ? "#17302A"
+              : "#FCF9F2";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillText(badge, bx + bw / 2, by + bh / 2 + 0.5);
@@ -853,7 +903,10 @@ export function TreeCanvas({
         : "cursor-pointer";
 
   return (
-    <div ref={containerRef} className="relative h-full w-full select-none">
+    <div
+      ref={containerRef}
+      className="relative h-full min-w-0 w-full overflow-hidden select-none"
+    >
       <canvas
         ref={canvasRef}
         role="img"
@@ -866,7 +919,7 @@ export function TreeCanvas({
         onPointerLeave={handlePointerLeave}
         onPointerDown={handlePointerDown}
         style={{ touchAction: "none" }}
-        className={`block h-full w-full ${cursorClass}`}
+        className={`block h-full max-w-full w-full ${cursorClass}`}
       />
     </div>
   );

@@ -197,7 +197,7 @@ export function TelemetryDrawer({
           aria-modal="true"
           aria-label="Netlify Server Live Telemetry"
           onClick={onCloseMobile}
-          className={`fixed inset-0 z-40 flex justify-end bg-[#17302A]/35 backdrop-blur-[1px] ${
+          className={`fixed inset-0 z-50 flex justify-end bg-[#17302A]/35 backdrop-blur-[1px] ${
             alwaysDrawer ? "" : "xl:hidden"
           }`}
         >

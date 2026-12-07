@@ -16,7 +16,7 @@ export type ConnectIntent =
   | { mode: "attract" }
   | { mode: "solo"; name: string }
   | { mode: "host"; name: string }
-  | { mode: "join"; code: string; name: string };
+  | { mode: "join"; code: string; name: string; recover1012?: boolean; origMode?: RoomMode };
 
 export interface EventEnvelope {
   id: number;
@@ -27,6 +27,8 @@ export interface EventEnvelope {
 export interface UseTipsySocketReturn {
   status: ConnectionStatus;
   rttMs: number | null;
+  clockOffsetMs: number;
+  serverClockOffsetMs: number;
   tickSeq: number;
   lastCloseCode: number | null;
   reconnectedFrom1012: boolean;
@@ -39,6 +41,8 @@ export interface UseTipsySocketReturn {
   telemetry: ServerTelemetry | null;
   gallery: GallerySnapshot[];
   lastEvent: EventEnvelope | null;
+  recentEvents: EventEnvelope[];
+  subscribeEvent: (cb: (event: GameEvent) => void) => () => void;
   lastMatchSnapshot: GallerySnapshot | null;
   connectionNotice: string | null;
   clearConnectionNotice: () => void;
@@ -110,6 +114,12 @@ function buildWsUrl(intent: ConnectIntent, sessionToken: string): string {
   } else if (intent.mode === "join") {
     params.set("code", intent.code.trim().toUpperCase());
     params.set("name", intent.name.trim() || "Guest");
+    if (intent.recover1012) {
+      params.set("recover", "1");
+      if (intent.origMode) {
+        params.set("origMode", intent.origMode);
+      }
+    }
   }
   return `${protocol}//${host}/api/ws?${params.toString()}`;
 }
@@ -135,6 +145,7 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
   );
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [rttMs, setRttMs] = useState<number | null>(null);
+  const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
   const [tickSeq, setTickSeq] = useState<number>(0);
   const [lastCloseCode, setLastCloseCode] = useState<number | null>(null);
   const [reconnectedFrom1012, setReconnectedFrom1012] = useState(false);
@@ -147,6 +158,7 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
   const [telemetry, setTelemetry] = useState<ServerTelemetry | null>(null);
   const [gallery, setGallery] = useState<GallerySnapshot[]>([]);
   const [lastEvent, setLastEvent] = useState<EventEnvelope | null>(null);
+  const [recentEvents, setRecentEvents] = useState<EventEnvelope[]>([]);
   const [lastMatchSnapshot, setLastMatchSnapshot] =
     useState<GallerySnapshot | null>(null);
   const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
@@ -154,6 +166,8 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
   const wsRef = useRef<WebSocket | null>(null);
   const intentRef = useRef<ConnectIntent>({ mode: "attract" });
   const activeRoomCodeRef = useRef<string | null>(null);
+  const activeRoomModeRef = useRef<RoomMode>("attract");
+  const playerIdRef = useRef<string | null>(null);
   const sessionTokenRef = useRef<string>(sessionToken);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
@@ -161,8 +175,16 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
   const pending1012Ref = useRef<boolean>(false);
   const lastCursorSentRef = useRef<number>(0);
   const eventCounterRef = useRef<number>(0);
+  const eventListenersRef = useRef<Set<(event: GameEvent) => void>>(new Set());
   const mountedRef = useRef<boolean>(true);
   const playerNameRef = useRef<string>(initialPlayerName);
+
+  const subscribeEvent = useCallback((cb: (event: GameEvent) => void) => {
+    eventListenersRef.current.add(cb);
+    return () => {
+      eventListenersRef.current.delete(cb);
+    };
+  }, []);
 
   useEffect(() => {
     sessionTokenRef.current = sessionToken;
@@ -222,16 +244,20 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
 
         if (intent.mode === "attract") {
           activeRoomCodeRef.current = "ATTRACT";
+          activeRoomModeRef.current = "attract";
           setMode("attract");
           setRoomCode("ATTRACT");
         } else if (intent.mode === "join") {
           const normalized = intent.code.trim().toUpperCase();
           activeRoomCodeRef.current = normalized;
-          setMode("party");
+          activeRoomModeRef.current = intent.origMode ?? "party";
+          setMode(intent.origMode ?? "party");
           setRoomCode(normalized);
         } else {
+          const resolvedMode: RoomMode = intent.mode === "solo" ? "solo" : "party";
           activeRoomCodeRef.current = null;
-          setMode(intent.mode === "solo" ? "solo" : "party");
+          activeRoomModeRef.current = resolvedMode;
+          setMode(resolvedMode);
           setRoomCode(null);
         }
       } else {
@@ -241,6 +267,10 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
       const scheduleReconnect = (code: number) => {
         if (!mountedRef.current) return;
         setLastCloseCode(code);
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          setStatus("offline");
+          return;
+        }
         setStatus("reconnecting");
 
         const isGraceful1012 = code === 1012;
@@ -254,12 +284,16 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
         }
         const attempt = reconnectAttemptsRef.current;
         reconnectAttemptsRef.current += 1;
+        const jitter = 0.75 + Math.random() * 0.5;
         const delayMs =
-          code === 1013
-            ? 5000
-            : isGraceful1012 && attempt === 0
-              ? 0
-              : Math.min(5000, 1000 * Math.pow(2, Math.min(2, attempt)));
+          isGraceful1012 && attempt === 0
+            ? 150
+            : Math.round(
+                (code === 1013
+                  ? 5000
+                  : Math.min(5000, 1000 * Math.pow(2, Math.min(3, attempt)))) *
+                  jitter
+              );
 
         const currentIntent = intentRef.current;
         const savedCode = activeRoomCodeRef.current;
@@ -269,6 +303,8 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
                 mode: "join",
                 code: savedCode,
                 name: playerNameRef.current.trim() || "Player",
+                recover1012: pending1012Ref.current,
+                origMode: activeRoomModeRef.current,
               }
             : currentIntent;
 
@@ -351,9 +387,11 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
           if (msg.mode !== "attract") {
             setConnectionNotice(null);
           }
+          playerIdRef.current = msg.playerId;
           setPlayerId(msg.playerId);
           setRoomCode(msg.roomCode);
           activeRoomCodeRef.current = msg.roomCode;
+          activeRoomModeRef.current = msg.mode;
           setMode(msg.mode);
           setIsHost(msg.isHost);
           if (msg.sessionToken && msg.sessionToken !== sessionTokenRef.current) {
@@ -372,7 +410,17 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
           setTickSeq(msg.tickSeq);
           setRoom(msg.room);
           setTelemetry(msg.telemetry);
+          activeRoomModeRef.current = msg.room.mode;
           setMode(msg.room.mode);
+          if (typeof msg.serverTs === "number" && Number.isFinite(msg.serverTs)) {
+            setClockOffsetMs(msg.serverTs - Date.now());
+          }
+          if (playerIdRef.current) {
+            const self = msg.room.players.find((p) => p.id === playerIdRef.current);
+            if (self) {
+              setIsHost(self.isHost);
+            }
+          }
           if (msg.room.code) {
             activeRoomCodeRef.current = msg.room.code;
             setRoomCode(msg.room.code);
@@ -382,17 +430,35 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
             setLastMatchSnapshot((prev) => (prev ? null : prev));
           }
         } else if (msg.type === "pong") {
-          const latency = Math.max(1, Math.round(Date.now() - msg.clientTs));
+          const now = Date.now();
+          const latency = Math.max(1, Math.round(now - msg.clientTs));
           setRttMs(latency);
+          if (typeof msg.serverTs === "number" && Number.isFinite(msg.serverTs)) {
+            setClockOffsetMs(msg.serverTs - (now - latency / 2));
+          }
         } else if (msg.type === "gallery_update") {
           setGallery(msg.items);
         } else if (msg.type === "event") {
           eventCounterRef.current += 1;
-          setLastEvent({
+          const envelope: EventEnvelope = {
             id: eventCounterRef.current,
             event: msg.event,
             receivedAt: Date.now(),
-          });
+          };
+          setLastEvent(envelope);
+          setRecentEvents((prev) =>
+            prev.length >= 32
+              ? [...prev.slice(-31), envelope]
+              : [...prev, envelope]
+          );
+          // Deliver synchronously to all imperative listeners so React 19 batching never drops simultaneous events
+          for (const listener of eventListenersRef.current) {
+            try {
+              listener(msg.event);
+            } catch {
+              // ignore listener error
+            }
+          }
           if (msg.event.kind === "match_end") {
             setLastMatchSnapshot(msg.event.snapshot);
           }
@@ -408,6 +474,21 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
         wsRef.current = null;
         if (ev.code === 4004) {
           setLastCloseCode(4004);
+          // Strip stale ?join= param from URL so reloads don't retry a dead room
+          if (window.location.search.includes("join=")) {
+            try {
+              const cleanUrl = new URL(window.location.href);
+              cleanUrl.searchParams.delete("join");
+              const nextSearch = cleanUrl.searchParams.toString();
+              window.history.replaceState(
+                {},
+                "",
+                `${cleanUrl.pathname}${nextSearch ? `?${nextSearch}` : ""}${cleanUrl.hash}`
+              );
+            } catch {
+              window.history.replaceState({}, "", window.location.pathname);
+            }
+          }
           setConnectionNotice(
             (prev) =>
               prev ??
@@ -452,8 +533,24 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
       openSocket({ mode: "attract" });
     }
 
+    const onOffline = () => {
+      if (mountedRef.current) {
+        setStatus("offline");
+      }
+    };
+    const onOnline = () => {
+      if (!mountedRef.current) return;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        openSocket(intentRef.current, true);
+      }
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+
     return () => {
       mountedRef.current = false;
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
       abortController.abort();
       clearTimers();
       closeSocketSafely(wsRef.current, "Component unmount");
@@ -538,9 +635,16 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
     setConnectionNotice(null);
   }, []);
 
+  const derivedIsHost =
+    (room && playerId
+      ? room.players.find((p) => p.id === playerId)?.isHost
+      : undefined) ?? isHost;
+
   return {
     status,
     rttMs,
+    clockOffsetMs,
+    serverClockOffsetMs: clockOffsetMs,
     tickSeq,
     lastCloseCode,
     reconnectedFrom1012,
@@ -548,11 +652,13 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
     sessionToken,
     roomCode,
     mode,
-    isHost,
+    isHost: derivedIsHost,
     room,
     telemetry,
     gallery,
     lastEvent,
+    recentEvents,
+    subscribeEvent,
     lastMatchSnapshot,
     connectionNotice,
     clearConnectionNotice,

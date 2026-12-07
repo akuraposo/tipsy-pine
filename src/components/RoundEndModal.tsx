@@ -1,7 +1,8 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Crown,
   Download,
+  Home,
   RotateCcw,
   Users,
   Sparkles,
@@ -10,7 +11,7 @@ import {
 } from "lucide-react";
 import type { GallerySnapshot, RoomSnapshot } from "../../shared/types.ts";
 import {
-  renderPolaroidDataUrl,
+  renderPolaroidDataUrlAsync,
   triggerPolaroidDownload,
 } from "../utils/polaroid.ts";
 import { MiniTreeThumb, MittenAvatar } from "./OrnamentIcon.tsx";
@@ -25,6 +26,7 @@ interface RoundEndModalProps {
   isCurrentMatch?: boolean;
   onPlayAgain: () => void;
   onHostParty: () => void;
+  onReturnHome?: () => void;
   onSelectGalleryItem: (item: GallerySnapshot) => void;
   onClosePreview?: () => void;
   onBackToMatchResult?: () => void;
@@ -39,11 +41,22 @@ export function RoundEndModal({
   isCurrentMatch = true,
   onPlayAgain,
   onHostParty,
+  onReturnHome,
   onSelectGalleryItem,
   onClosePreview,
   onBackToMatchResult,
 }: RoundEndModalProps) {
-  const polaroidUrl = useMemo(() => renderPolaroidDataUrl(snapshot), [snapshot]);
+  const [polaroidUrl, setPolaroidUrl] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    void renderPolaroidDataUrlAsync(snapshot).then((url) => {
+      if (active) setPolaroidUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [snapshot]);
 
   const isTimber = snapshot.outcome === "timber";
   const normalizedFinalAngle =
@@ -68,11 +81,11 @@ export function RoundEndModal({
       aria-modal="true"
       aria-labelledby="round-end-title"
       onClick={previewOnly && onClosePreview ? onClosePreview : undefined}
-      className="fixed inset-0 z-30 flex items-center justify-center bg-[#17302A]/35 p-3 backdrop-blur-[2px] sm:p-5"
+      className="fixed inset-x-0 top-[56px] bottom-0 z-30 flex items-center justify-center bg-[#17302A]/35 p-3 backdrop-blur-[2px] sm:p-5"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[94dvh] w-full max-w-[940px] flex-col gap-3 overflow-y-auto thin-scroll"
+        className="flex max-h-full w-full max-w-[940px] flex-col gap-3 overflow-y-auto thin-scroll"
       >
         {/* Main 2-Column Editorial Celebration Card */}
         <div className="editorial-card-raised relative grid shrink-0 grid-cols-1 overflow-hidden rounded-2xl md:grid-cols-[340px_1fr]">
@@ -284,6 +297,17 @@ export function RoundEndModal({
                     <Users className="h-4 w-4" />
                     <span>Host Party Room</span>
                   </button>
+
+                  {onReturnHome && (
+                    <button
+                      type="button"
+                      onClick={onReturnHome}
+                      className="editorial-pill inline-flex items-center gap-2 rounded-full bg-[#FCF9F2] px-4 py-2.5 text-sm font-semibold text-[#475D56] hover:bg-[#EBE3D3] hover:text-[#17302A]"
+                    >
+                      <Home className="h-4 w-4" />
+                      <span>Back to Lobby</span>
+                    </button>
+                  )}
 
                   {!isCurrentMatch && onBackToMatchResult && (
                     <button

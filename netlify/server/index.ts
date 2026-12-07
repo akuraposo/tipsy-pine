@@ -7,7 +7,35 @@ import {
   type Config,
   type Context,
 } from "@netlify/server";
+import { MAX_ROOMS } from "../../shared/constants.ts";
 import { serverCore } from "./rooms.ts";
+
+export function isAllowedWsOrigin(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true; // Non-browser CLI / health probes
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.origin === url.origin) return true;
+    const reqHost = req.headers.get("host")?.toLowerCase();
+    if (reqHost && parsed.host.toLowerCase() === reqHost) return true;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "[::1]" ||
+      host === "::1" ||
+      host.endsWith(".netlify.app")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export const config: Config = {
   path: ["/api/*"],
@@ -27,7 +55,7 @@ onHealthCheck(
     const metrics = serverCore.getHealthMetrics();
     return {
       utilization: {
-        game_rooms: Math.min(1, metrics.activeRooms / 50),
+        game_rooms: Math.min(1, metrics.activeRooms / MAX_ROOMS),
       },
       namedMetrics: {
         active_rooms: metrics.activeRooms,
@@ -90,12 +118,28 @@ export default async function handler(
       );
     }
 
+    if (!isAllowedWsOrigin(req, url)) {
+      return new Response(JSON.stringify({ error: "Forbidden origin" }), {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    const clientIp =
+      (context as { ip?: string } | undefined)?.ip ??
+      req.headers.get("x-nf-client-connection-ip") ??
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+      "unknown";
+
     try {
       const { socket, response } = upgradeWebSocket(req, { idleTimeout: 30 });
 
       socket.onopen = () => {
         try {
-          serverCore.handleSocketConnect(socket, url);
+          serverCore.handleSocketConnect(socket, url, clientIp);
         } catch {
           try {
             socket.close(1011, "Connection initialization failed");
@@ -107,11 +151,8 @@ export default async function handler(
 
       socket.onmessage = (event: MessageEvent) => {
         try {
-          const data =
-            typeof event.data === "string"
-              ? event.data
-              : String(event.data ?? "");
-          serverCore.handleSocketMessage(socket, data);
+          if (typeof event.data !== "string") return;
+          serverCore.handleSocketMessage(socket, event.data);
         } catch {
           // Ignore malformed frame errors
         }

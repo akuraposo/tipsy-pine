@@ -11,6 +11,7 @@ interface VelvetTrayProps {
   topperUsed: boolean;
   solsticeRush: boolean;
   disabled: boolean;
+  clockOffsetMs?: number;
   onSelectSlot: (slotIndex: number) => void;
   onStartDrag: (
     slotIndex: number,
@@ -47,27 +48,26 @@ export function VelvetTray({
   topperUsed,
   solsticeRush,
   disabled,
+  clockOffsetMs = 0,
   onSelectSlot,
   onStartDrag,
   onQuickHang,
 }: VelvetTrayProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const currentNowMs = Math.max(nowMs, Date.now());
+  const serverNowMs = nowMs + clockOffsetMs;
 
-  // Tick smoothly whenever any slot is refilling
+  // Tick at 10Hz whenever any slot is refilling (avoids 60fps React re-render overhead)
   const hasRefilling = tray.some(
-    (s) => s.refillAtMs !== null && s.refillAtMs > currentNowMs
+    (s) => s.refillAtMs !== null && s.refillAtMs > serverNowMs
   );
 
   useEffect(() => {
     if (!hasRefilling) return;
-    let rafId = 0;
-    const step = () => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
       setNowMs(Date.now());
-      rafId = window.requestAnimationFrame(step);
-    };
-    rafId = window.requestAnimationFrame(step);
-    return () => window.cancelAnimationFrame(rafId);
+    }, 100);
+    return () => window.clearInterval(id);
   }, [hasRefilling]);
 
   const topperReady = topperUnlocked && !topperClaimed && !topperUsed && !disabled;
@@ -80,7 +80,7 @@ export function VelvetTray({
     const activeSlot = tray.find((s) => s.slotIndex === selectedSlot);
     if (!activeSlot?.ornamentId) return null;
     const isRefilling =
-      activeSlot.refillAtMs !== null && activeSlot.refillAtMs > currentNowMs;
+      activeSlot.refillAtMs !== null && activeSlot.refillAtMs > serverNowMs;
     if (isRefilling) return null;
     return ORNAMENTS[activeSlot.ornamentId];
   })();
@@ -91,15 +91,15 @@ export function VelvetTray({
     <div
       role="group"
       aria-label="Ornament tray"
-      className="editorial-card-raised mx-auto flex w-full max-w-[740px] flex-col gap-1 rounded-2xl p-1 sm:gap-1.5 sm:p-2 xl:p-2.5"
+      className="editorial-card-raised mx-auto flex w-full min-w-0 max-w-full flex-col gap-1 overflow-hidden rounded-2xl p-1 sm:max-w-[740px] sm:gap-1.5 sm:p-2 xl:p-2.5"
     >
-      <div className="flex w-full items-stretch gap-1 sm:gap-2 xl:gap-2.5">
+      <div className="flex w-full min-w-0 items-stretch gap-1 sm:gap-2 xl:gap-2.5">
         {/* 3 Tray Slots */}
       {tray.map((slot) => {
         const def = slot.ornamentId ? ORNAMENTS[slot.ornamentId] : null;
         const remainingMs =
           slot.refillAtMs !== null
-            ? Math.max(0, Math.min(TRAY_REFILL_COOLDOWN_MS, slot.refillAtMs - currentNowMs))
+            ? Math.max(0, Math.min(TRAY_REFILL_COOLDOWN_MS, slot.refillAtMs - serverNowMs))
             : 0;
         const isRefilling = !def || remainingMs > 0;
         const isUnavailable = disabled || isRefilling;
@@ -117,6 +117,7 @@ export function VelvetTray({
           <button
             key={slot.slotIndex}
             type="button"
+            data-tray-slot="true"
             disabled={isUnavailable}
             aria-pressed={isSelected}
             aria-label={
@@ -124,8 +125,9 @@ export function VelvetTray({
                 ? `Slot ${slot.slotIndex + 1}: ${def.name}, ${def.weightGrams} grams, +${displayPoints} points${isRefilling ? ", refilling" : ""}`
                 : `Slot ${slot.slotIndex + 1}: Refilling ornament`
             }
-            onClick={() => {
+            onClick={(e) => {
               if (!isUnavailable) onSelectSlot(slot.slotIndex);
+              if (e.detail > 0) e.currentTarget.blur();
             }}
             onPointerDown={(e) => {
               if (e.button !== 0 || isUnavailable || !slot.ornamentId) return;
@@ -230,6 +232,7 @@ export function VelvetTray({
       {/* Special Brass Star Topper Slot (illuminates at T-15s) */}
       <button
         type="button"
+        data-tray-slot="true"
         disabled={!topperReady}
         aria-pressed={topperSelected}
         aria-label={
@@ -239,8 +242,9 @@ export function VelvetTray({
               ? `Brass Star Topper, +${topperDef.basePoints} points, ready for Apex Spire`
               : "Brass Star Topper, unlocks at 15 seconds remaining"
         }
-        onClick={() => {
+        onClick={(e) => {
           if (topperReady) onSelectSlot(-1);
+          if (e.detail > 0) e.currentTarget.blur();
         }}
         onPointerDown={(e) => {
           if (e.button !== 0 || !topperReady) return;
@@ -254,7 +258,7 @@ export function VelvetTray({
               ? "Select or drag onto the Apex Spire for +200★ (Key: T)"
               : "Unlocks at T-15s during Solstice Rush"
         }
-        className={`relative flex w-[76px] shrink-0 flex-col items-center justify-center rounded-xl border px-1 py-1.5 text-center transition-all select-none sm:w-[124px] sm:px-2 ${
+        className={`relative flex w-[70px] shrink-0 flex-col items-center justify-center rounded-xl border px-1 py-1.5 text-center transition-all select-none sm:w-[124px] sm:px-2 ${
           topperSelected
             ? "cursor-grab border-[#C89B3C] bg-[#17302A] text-[#F6F1E7] ring-2 ring-[#C89B3C] active:cursor-grabbing"
             : topperReady

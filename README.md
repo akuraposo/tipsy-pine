@@ -1,5 +1,7 @@
 # Tipsy Pine
 
+Play live: https://tipsy-pine-game.netlify.app
+
 Tipsy Pine is a 4-player holiday tree-decorating physics game built for Netlify Unwrapped 2026 (Track 1: Holiday Games). Styled after Nordic paper-cut craft (*Juleklip*) and brass ornaments, players hang weighted ornaments on a shared pine over a 60-second round while keeping the trunk inside its `±30°` tipping limit.
 
 Opening the page connects straight to a live WebSocket room where three server-side bots decorate and sway a tree at `30Hz`. From there, you can play solo against three bots in one click without signing in, or host a 5-character party room to play across browsers and phones.
@@ -10,7 +12,7 @@ Opening the page connects straight to a live WebSocket room where three server-s
 
 Each player has a 3-slot velvet ornament tray, and placed slots refill independently after `1.2s`. Click or tap an ornament in the tray (or press `1`, `2`, `3`, and `T` or `4` for the topper), then click or tap an open brass hook on the tree, or drag the ornament directly onto a hook. Hovering or selecting a hook previews the expected tilt shift before you commit.
 
-Four 1-tap `Table Reactions` buttons (`Timber!`, `Nice save!`, `Barnaby!`, `Too heavy!`) pop speech bubbles (`Timber! 😱`, `Nice save! 👏`, `Barnaby!! 🐈`, `Too heavy! ⚖️`) beside your knitted-mitten cursor on every connected screen. A procedural Web Audio synthesizer (`src/audio/soundEngine.ts`) generates wood creaks pitched to trunk lean past `16°`, glass clinks, brass chimes, shatter bursts, and collapse clatter, with a mute toggle (`M`) in the top bar. Audio stays silent during Attract Mode until your first pointer interaction.
+Four 1-tap `Table Reactions` buttons (`Timber!`, `Nice save!`, `Barnaby!`, `Too heavy!`) pop crisp text speech bubbles beside your knitted-mitten cursor on every connected screen. A procedural Web Audio synthesizer (`src/audio/soundEngine.ts`) generates wood creaks pitched to trunk lean past `16°`, glass clinks, brass chimes, shatter bursts, and collapse clatter, with a mute toggle (`M`) in the top bar. Audio stays silent during Attract Mode until your first pointer interaction.
 
 ### 19 branch hooks
 

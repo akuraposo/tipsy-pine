@@ -9,10 +9,16 @@ import {
 import type {
   GameEvent,
   HungOrnament,
-  OrnamentId,
   PlayerState,
   TreePhysicsState,
 } from "../../shared/types.ts";
+import {
+  degToRad,
+  predictTiltDelta,
+  radToDeg,
+} from "../../shared/physicsMath.ts";
+
+export { degToRad, predictTiltDelta, radToDeg };
 
 export interface InternalPhysicsState {
   angleRad: number;
@@ -34,14 +40,6 @@ export function createInitialPhysicsState(): InternalPhysicsState {
     dangerZone: false,
     collapsed: false,
   };
-}
-
-export function radToDeg(rad: number): number {
-  return (rad * 180) / Math.PI;
-}
-
-export function degToRad(deg: number): number {
-  return (deg * Math.PI) / 180;
 }
 
 export function toPublicPhysicsState(s: InternalPhysicsState): TreePhysicsState {
@@ -166,64 +164,6 @@ export function stepPhysics(
   };
 }
 
-/**
- * Pure helper estimating the equilibrium tilt delta (in degrees)
- * if `ornamentId` were hung on `hookId` right now.
- */
-export function predictTiltDelta(
-  hooks: Record<string, HungOrnament>,
-  currentAngleDeg: number,
-  ornamentId: OrnamentId,
-  hookId: string,
-  windTorque: number = 0
-): number {
-  const targetHook = HOOK_MAP[hookId];
-  const targetOrn = ORNAMENTS[ornamentId];
-  if (!targetHook || !targetOrn) return 0;
-
-  const solveEquilibriumDeg = (extraHook?: {
-    x: number;
-    y: number;
-    weightUnits: number;
-  }): number => {
-    let theta = degToRad(currentAngleDeg);
-    for (let i = 0; i < 6; i++) {
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
-      let gTorque = windTorque;
-
-      for (const hung of Object.values(hooks)) {
-        const h = HOOK_MAP[hung.hookId];
-        const o = ORNAMENTS[hung.ornamentId];
-        if (!h || !o) continue;
-        gTorque +=
-          (o.weightGrams / 100) *
-          (h.x * cosT + h.y * PHYSICS_PARAMS.heightGravityFactor * sinT);
-      }
-
-      if (extraHook) {
-        gTorque +=
-          extraHook.weightUnits *
-          (extraHook.x * cosT +
-            extraHook.y * PHYSICS_PARAMS.heightGravityFactor * sinT);
-      }
-
-      const nextTheta = gTorque / PHYSICS_PARAMS.kTrunk;
-      theta = Math.max(-degToRad(35), Math.min(degToRad(35), nextTheta));
-    }
-    return radToDeg(theta);
-  };
-
-  const baseEq = solveEquilibriumDeg();
-  const nextEq = solveEquilibriumDeg({
-    x: targetHook.x,
-    y: targetHook.y,
-    weightUnits: targetOrn.weightGrams / 100,
-  });
-
-  return Number((nextEq - baseEq).toFixed(1));
-}
-
 export function determineToppler(
   hooks: Record<string, HungOrnament>,
   players: PlayerState[],
@@ -281,5 +221,6 @@ export function determineToppler(
 
   if (worstPlayerId) return worstPlayerId;
   if (lastPlacerId && activePlayerIds.has(lastPlacerId)) return lastPlacerId;
-  return players[0]?.id ?? null;
+  // Pure hazard collapse after shatters — no individual Toppler shame penalty
+  return null;
 }

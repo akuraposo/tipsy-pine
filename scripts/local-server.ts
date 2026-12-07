@@ -23,15 +23,31 @@ class WsAdapter implements SocketLike {
 
 serverCore.ensureStarted();
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
 const activeAdapters = new Set<WsAdapter>();
 
 const server = http.createServer(async (req, res) => {
   try {
     const reqUrl = `http://${req.headers.host ?? `${HOST}:${PORT}`}${req.url ?? "/"}`;
+    const parsed = new URL(reqUrl);
+    if (parsed.pathname.replace(/\/+$/, "") === "/api/ws") {
+      res.statusCode = 426;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Upgrade", "websocket");
+      res.end(JSON.stringify({ error: "WebSocket upgrade required" }));
+      return;
+    }
+    const normalizedHeaders = new Headers();
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (Array.isArray(val)) {
+        for (const item of val) normalizedHeaders.append(key, item);
+      } else if (typeof val === "string") {
+        normalizedHeaders.set(key, val);
+      }
+    }
     const webReq = new Request(reqUrl, {
       method: req.method ?? "GET",
-      headers: req.headers as HeadersInit,
+      headers: normalizedHeaders,
     });
     const webRes = serverCore.handleHttpRequest(webReq);
 
@@ -69,10 +85,48 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === "string" && originHeader.length > 0) {
+    let originAllowed = false;
+    try {
+      const parsedOrigin = new URL(originHeader);
+      const reqHost = req.headers.host?.toLowerCase();
+      const host = parsedOrigin.hostname.toLowerCase();
+      originAllowed =
+        (parsedOrigin.protocol === "http:" || parsedOrigin.protocol === "https:") &&
+        (parsedOrigin.origin === reqUrl.origin ||
+          (Boolean(reqHost) && parsedOrigin.host.toLowerCase() === reqHost) ||
+          host === "localhost" ||
+          host === "127.0.0.1" ||
+          host === "[::1]" ||
+          host === "::1" ||
+          host.endsWith(".netlify.app"));
+    } catch {
+      originAllowed = false;
+    }
+    if (!originAllowed) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+  }
+
+  const clientIp = req.socket.remoteAddress ?? "127.0.0.1";
+
   wss.handleUpgrade(req, socket, head, (ws) => {
     const adapter = new WsAdapter(ws);
     activeAdapters.add(adapter);
-    serverCore.handleSocketConnect(adapter, reqUrl);
+    try {
+      serverCore.handleSocketConnect(adapter, reqUrl, clientIp);
+    } catch {
+      try {
+        adapter.close(1011, "Connection initialization failed");
+      } catch {
+        // Ignore
+      }
+      activeAdapters.delete(adapter);
+      return;
+    }
 
     ws.on("message", (data, isBinary) => {
       const text = isBinary ? "" : data.toString();

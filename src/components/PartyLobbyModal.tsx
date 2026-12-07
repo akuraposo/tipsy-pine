@@ -25,12 +25,19 @@ export function PartyLobbyModal({
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onLeave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
-  }, []);
+  }, [onLeave]);
 
   const inviteUrl = useMemo(() => {
     if (typeof window === "undefined") return `/?join=${room.code}`;
@@ -53,13 +60,15 @@ export function PartyLobbyModal({
 
   const humanCount = room.players.filter((p) => !p.isBot).length;
   const openSeats = Math.max(0, 4 - room.players.length);
+  const hostConnected = room.players.some((p) => !p.isBot && p.isHost && p.connected);
+  const canStart = isHost || !hostConnected;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="party-lobby-title"
-      className="fixed inset-0 z-30 flex items-center justify-center bg-[#17302A]/30 p-3 backdrop-blur-[2px] sm:p-4"
+      className="fixed inset-x-0 top-14 bottom-0 z-30 flex items-center justify-center bg-[#17302A]/30 p-3 backdrop-blur-[2px] sm:p-4"
     >
       <div className="editorial-card-raised max-h-[94dvh] w-full max-w-[660px] overflow-y-auto thin-scroll rounded-2xl p-4 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#17302A]/12 pb-4">
@@ -207,8 +216,11 @@ export function PartyLobbyModal({
                         </div>
                       </div>
                       <span
-                        className="h-2 w-2 shrink-0 rounded-full bg-[#2E7D5B]"
-                        aria-label="Connected"
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          p.connected ? "bg-[#2E7D5B]" : "bg-[#7A8A83]/50"
+                        }`}
+                        title={p.connected ? "Connected" : "Disconnected"}
+                        aria-label={p.connected ? "Connected" : "Disconnected"}
                       />
                     </div>
                   );
@@ -227,7 +239,7 @@ export function PartyLobbyModal({
             </div>
 
             <div className="mt-4 flex flex-col gap-2">
-              {isHost ? (
+              {canStart ? (
                 <button
                   type="button"
                   onClick={onStartMatch}

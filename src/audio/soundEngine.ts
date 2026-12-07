@@ -76,7 +76,7 @@ class TipsySoundEngine {
     if (!ready) return;
     try {
       const { ctx, dest } = ready;
-      if (ctx.state === "closed") return;
+      if (ctx.state !== "running") return;
       fn(ctx, dest, ctx.currentTime);
     } catch {
       // Never throw on headless or restricted Web Audio implementations

@@ -7,7 +7,7 @@ Built Tipsy Pine for #NetlifyUnwrapped: a 4-player physics game running a 30Hz t
 
 Hang 120g Nutcrackers, survive Barnaby the Cat, shatter glass baubles past 22°, and keep the pine under 30°.
 
-Play live: <URL>
+Play live: https://tipsy-pine-game.netlify.app
 ```
 (271 characters counting a 23-char X link)
 
@@ -17,11 +17,11 @@ Play live: <URL>
 ```text
 We built Tipsy Pine for #NetlifyUnwrapped (Track 1: Holiday Games).
 
-Up to 4 players in knitted mittens hang weighted ornaments on one swaying pine without tipping it past 30°. Play solo vs 3 server bots in one click, or open a 4-letter party room:
+Up to 4 players in knitted mittens hang weighted ornaments on one swaying pine without tipping it past 30°. Play solo vs 3 bots in one click, or host a 5-character party room:
 
-<URL>
+https://tipsy-pine-game.netlify.app
 ```
-(273 characters counting a 23-char X link)
+(272 characters counting a 23-char X link)
 
 ### Post 2
 ```text

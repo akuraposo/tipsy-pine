@@ -19,7 +19,10 @@ import { TopBar } from "./components/TopBar.tsx";
 import { VelvetTray } from "./components/VelvetTray.tsx";
 import { useTipsySocket } from "./hooks/useTipsySocket.ts";
 
-function buildFallbackSnapshot(room: RoomSnapshot): GallerySnapshot {
+function buildFallbackSnapshot(
+  room: RoomSnapshot,
+  createdAt: number
+): GallerySnapshot {
   const sorted = [...room.players].sort((a, b) => {
     if (a.isWinner !== b.isWinner) return a.isWinner ? -1 : 1;
     if (a.isToppler !== b.isToppler) return a.isToppler ? 1 : -1;
@@ -33,7 +36,7 @@ function buildFallbackSnapshot(room: RoomSnapshot): GallerySnapshot {
   const toppler = room.players.find((p) => p.isToppler) ?? null;
   const outcome = room.outcome ?? (room.physics.collapsed ? "timber" : "standing");
   return {
-    id: `local-${room.code}-${Date.now()}`,
+    id: `local-${room.code}-${createdAt}`,
     roomCode: room.code,
     outcome,
     finalAngleDeg: room.physics.angleDeg,
@@ -44,7 +47,7 @@ function buildFallbackSnapshot(room: RoomSnapshot): GallerySnapshot {
       outcome === "timber"
         ? `Tree toppled at ${Math.abs(room.physics.angleDeg).toFixed(1)}°!`
         : "Held upright through Solstice Rush!",
-    createdAt: Date.now(),
+    createdAt,
     hooks: Object.values(room.hooks).map((h) => ({
       hookId: h.hookId,
       ornamentId: h.ornamentId,
@@ -133,6 +136,7 @@ export default function App() {
   const {
     status,
     rttMs,
+    serverClockOffsetMs,
     tickSeq,
     reconnectedFrom1012,
     playerId,
@@ -143,6 +147,7 @@ export default function App() {
     telemetry,
     gallery,
     lastEvent,
+    recentEvents,
     lastMatchSnapshot,
     connectionNotice,
     clearConnectionNotice,
@@ -214,12 +219,14 @@ export default function App() {
   // Keep selectedSlot aligned with an available tray slot during active play
   useEffect(() => {
     if (!me || mode === "attract" || room?.phase !== "playing") return;
-    const now = Date.now();
+    const serverNow = Date.now() + serverClockOffsetMs;
 
     if (selectedSlot === -1) {
       if (!room.topperUnlocked || room.topperClaimed || me.topperUsed) {
         const ready = me.tray.find(
-          (s) => s.ornamentId !== null && (s.refillAtMs === null || s.refillAtMs <= now)
+          (s) =>
+            s.ornamentId !== null &&
+            (s.refillAtMs === null || s.refillAtMs <= serverNow)
         );
         setSelectedSlot(ready ? ready.slotIndex : 0);
       }
@@ -230,44 +237,58 @@ export default function App() {
     const currentReady =
       current &&
       current.ornamentId !== null &&
-      (current.refillAtMs === null || current.refillAtMs <= now);
+      (current.refillAtMs === null || current.refillAtMs <= serverNow);
 
     if (!currentReady) {
       const nextReady = me.tray.find(
-        (s) => s.ornamentId !== null && (s.refillAtMs === null || s.refillAtMs <= now)
+        (s) =>
+          s.ornamentId !== null &&
+          (s.refillAtMs === null || s.refillAtMs <= serverNow)
       );
       if (nextReady) {
         setSelectedSlot(nextReady.slotIndex);
       }
     }
-  }, [me, mode, room?.phase, room?.topperUnlocked, room?.topperClaimed, selectedSlot]);
+  }, [
+    me,
+    mode,
+    room?.phase,
+    room?.topperUnlocked,
+    room?.topperClaimed,
+    selectedSlot,
+    serverClockOffsetMs,
+  ]);
 
-  // Play procedural Web Audio SFX on server events
+  // Play procedural Web Audio SFX for every event in the queue (never drops simultaneous shatters in React 19)
   useEffect(() => {
-    if (!lastEvent || lastEvent.id === lastAudioEventIdRef.current) return;
-    lastAudioEventIdRef.current = lastEvent.id;
-    // Stay silent during attract mode so visiting the landing page never surprises the user
-    if (mode === "attract") return;
+    if (recentEvents.length === 0) return;
 
-    const ev = lastEvent.event;
-    if (ev.kind === "placed") {
-      const weight = ORNAMENTS[ev.ornamentId]?.weightGrams ?? 35;
-      soundEngine.playPlace(ev.isSolstice2x, weight);
-    } else if (ev.kind === "slot_rejected") {
-      soundEngine.playReject();
-    } else if (ev.kind === "shatter") {
-      soundEngine.playShatter();
-    } else if (ev.kind === "hazard") {
-      if (ev.hazard === "porch_draft") soundEngine.playPorchDraft();
-      else if (ev.hazard === "barnaby_cat") soundEngine.playBarnabyCat();
-      else if (ev.hazard === "solstice_rush") soundEngine.playSolsticeBell();
-    } else if (ev.kind === "reaction") {
-      soundEngine.playReactionPop();
-    } else if (ev.kind === "match_end") {
-      if (ev.outcome === "timber") soundEngine.playTimber();
-      else soundEngine.playStillStanding();
+    for (const envelope of recentEvents) {
+      if (envelope.id <= lastAudioEventIdRef.current) continue;
+      lastAudioEventIdRef.current = envelope.id;
+      // Stay silent during attract mode so visiting the landing page never surprises the user
+      if (mode === "attract") continue;
+
+      const ev = envelope.event;
+      if (ev.kind === "placed") {
+        const weight = ORNAMENTS[ev.ornamentId]?.weightGrams ?? 35;
+        soundEngine.playPlace(ev.isSolstice2x, weight);
+      } else if (ev.kind === "slot_rejected") {
+        soundEngine.playReject();
+      } else if (ev.kind === "shatter") {
+        soundEngine.playShatter();
+      } else if (ev.kind === "hazard") {
+        if (ev.hazard === "porch_draft") soundEngine.playPorchDraft();
+        else if (ev.hazard === "barnaby_cat") soundEngine.playBarnabyCat();
+        else if (ev.hazard === "solstice_rush") soundEngine.playSolsticeBell();
+      } else if (ev.kind === "reaction") {
+        soundEngine.playReactionPop();
+      } else if (ev.kind === "match_end") {
+        if (ev.outcome === "timber") soundEngine.playTimber();
+        else soundEngine.playStillStanding();
+      }
     }
-  }, [lastEvent, mode]);
+  }, [recentEvents, mode]);
 
   // Subtle wood-creak SFX when tree leans sharply during active play
   useEffect(() => {
@@ -308,7 +329,7 @@ export default function App() {
     if (mode === "attract" || room?.phase !== "playing" || !me) return;
     if (previewSnapshot || telemetryDrawerOpen) return;
 
-    const now = Date.now();
+    const serverNow = Date.now() + serverClockOffsetMs;
     let activeSlot: number | null = selectedSlot;
 
     if (activeSlot === -1) {
@@ -320,7 +341,7 @@ export default function App() {
       const isReady =
         slot &&
         slot.ornamentId !== null &&
-        (slot.refillAtMs === null || slot.refillAtMs <= now);
+        (slot.refillAtMs === null || slot.refillAtMs <= serverNow);
       if (!isReady) {
         activeSlot = null;
       }
@@ -330,7 +351,7 @@ export default function App() {
       const fallback = me.tray.find(
         (s) =>
           s.ornamentId !== null &&
-          (s.refillAtMs === null || s.refillAtMs <= now)
+          (s.refillAtMs === null || s.refillAtMs <= serverNow)
       );
       if (!fallback) return;
       activeSlot = fallback.slotIndex;
@@ -349,6 +370,7 @@ export default function App() {
     previewSnapshot,
     telemetryDrawerOpen,
     selectedSlot,
+    serverClockOffsetMs,
     placeOrnament,
   ]);
 
@@ -364,8 +386,11 @@ export default function App() {
       );
     };
 
-    const isFocusedButtonOrLink = (el: EventTarget | Element | null): boolean => {
+    const isFocusedNonTrayButtonOrLink = (
+      el: EventTarget | Element | null
+    ): boolean => {
       if (!el || !(el instanceof HTMLElement)) return false;
+      if (el.closest('[data-tray-slot="true"]')) return false;
       return Boolean(el.closest("button, a, [role='button'], [role='link']"));
     };
 
@@ -409,13 +434,13 @@ export default function App() {
         !previewSnapshot &&
         !telemetryDrawerOpen
       ) {
-        const now = Date.now();
+        const serverNow = Date.now() + serverClockOffsetMs;
         const selectReadySlot = (idx: number) => {
           const slot = me?.tray.find((s) => s.slotIndex === idx);
           if (
             slot &&
             slot.ornamentId !== null &&
-            (slot.refillAtMs === null || slot.refillAtMs <= now)
+            (slot.refillAtMs === null || slot.refillAtMs <= serverNow)
           ) {
             setSelectedSlot(idx);
           }
@@ -433,8 +458,8 @@ export default function App() {
           setSelectedSlot(-1);
         } else if (
           (e.key === "Enter" || e.key === " " || e.code === "Space") &&
-          !isFocusedButtonOrLink(e.target) &&
-          !isFocusedButtonOrLink(document.activeElement)
+          !isFocusedNonTrayButtonOrLink(e.target) &&
+          !isFocusedNonTrayButtonOrLink(document.activeElement)
         ) {
           e.preventDefault();
           handleQuickHang();
@@ -453,14 +478,22 @@ export default function App() {
     mode,
     room,
     me,
+    serverClockOffsetMs,
   ]);
 
   const selectedOrnamentId: OrnamentId | null = useMemo(() => {
     if (selectedSlot === -1) return "topper";
     if (selectedSlot === null || !me) return null;
     const slot = me.tray.find((s) => s.slotIndex === selectedSlot);
-    return slot?.ornamentId ?? null;
-  }, [selectedSlot, me]);
+    if (!slot?.ornamentId) return null;
+    if (
+      slot.refillAtMs !== null &&
+      slot.refillAtMs > Date.now() + serverClockOffsetMs
+    ) {
+      return null;
+    }
+    return slot.ornamentId;
+  }, [selectedSlot, me, serverClockOffsetMs]);
 
   const handlePlaySolo = useCallback(() => {
     soundEngine.unlock();
@@ -561,10 +594,46 @@ export default function App() {
   const isLobby = !isAttract && room?.phase === "lobby";
   const isEnded = !isAttract && room?.phase === "ended";
 
+  const latestRoomRef = useRef<RoomSnapshot | null>(room);
+  latestRoomRef.current = room;
+  const fallbackMetaRef = useRef<{ key: string; ts: number }>({
+    key: "",
+    ts: 0,
+  });
+
+  const endRoomCode = isEnded && room ? room.code : "";
+  const endPhase = isEnded && room ? room.phase : "";
+  const endOutcome =
+    isEnded && room
+      ? (room.outcome ?? (room.physics.collapsed ? "timber" : "standing"))
+      : "";
+  const endAngleRounded =
+    isEnded && room ? Math.round(room.physics.angleDeg * 10) : 0;
+  const endHookCount = isEnded && room ? Object.keys(room.hooks).length : 0;
+  const endWinnerId = isEnded && room ? (room.winnerId ?? "") : "";
+
+  const fallbackEndSnapshot = useMemo<GallerySnapshot | null>(() => {
+    if (!endRoomCode || endPhase !== "ended") return null;
+    const snapRoom = latestRoomRef.current;
+    if (!snapRoom) return null;
+    const key = `${endRoomCode}:${endPhase}:${endOutcome}:${endAngleRounded}:${endHookCount}:${endWinnerId}`;
+    if (fallbackMetaRef.current.key !== key) {
+      fallbackMetaRef.current = { key, ts: Date.now() };
+    }
+    return buildFallbackSnapshot(snapRoom, fallbackMetaRef.current.ts);
+  }, [
+    endRoomCode,
+    endPhase,
+    endOutcome,
+    endAngleRounded,
+    endHookCount,
+    endWinnerId,
+  ]);
+
   const activeEndSnapshot = useMemo(() => {
-    if (!isEnded || !room) return null;
-    return selectedEndSnapshot ?? lastMatchSnapshot ?? buildFallbackSnapshot(room);
-  }, [isEnded, room, selectedEndSnapshot, lastMatchSnapshot]);
+    if (!isEnded) return null;
+    return selectedEndSnapshot ?? lastMatchSnapshot ?? fallbackEndSnapshot;
+  }, [isEnded, selectedEndSnapshot, lastMatchSnapshot, fallbackEndSnapshot]);
 
   const sortedMobilePlayers = useMemo(() => {
     if (!room) return [];
@@ -580,7 +649,7 @@ export default function App() {
   }, [room]);
 
   return (
-    <div className="paper-grain flex h-[100dvh] w-full flex-col overflow-hidden text-[#17302A]">
+    <div className="paper-grain flex h-[100dvh] w-full max-w-[100vw] flex-col overflow-hidden overflow-x-clip text-[#17302A]">
       {/* Top 56px Utility Bar */}
       <TopBar
         mode={mode}
@@ -596,9 +665,27 @@ export default function App() {
         onOpenSecondTab={handleOpenSecondTab}
       />
 
+      {/* Global Dismissible Connection Notice Banner (for Solo, Party Lobby, Playing & RoundEnd) */}
+      {connectionNotice && !isAttract && (
+        <div
+          role="alert"
+          className="relative z-40 flex w-full shrink-0 items-center justify-between gap-2 border-b border-[#C84630]/30 bg-[#F4E3DC] px-3 py-1.5 text-xs font-medium text-[#8C2B1B] sm:px-5"
+        >
+          <span className="min-w-0 truncate">{connectionNotice}</span>
+          <button
+            type="button"
+            onClick={clearConnectionNotice}
+            className="shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold text-[#8C2B1B] transition-colors hover:bg-[#C84630]/15"
+            aria-label="Dismiss notice"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {/* Main Content Stage */}
       {isAttract ? (
-        <main className="relative flex-1 min-h-0 overflow-hidden">
+        <main className="relative flex-1 min-h-0 min-w-0 w-full overflow-hidden">
           {/* Live Swaying Attract Tree (decorated in real time by 3 Netlify Server bots) */}
           <TreeCanvas
             room={room}
@@ -609,6 +696,7 @@ export default function App() {
             interactive={false}
             attractOffsetRight={true}
             lastEvent={lastEvent}
+            recentEvents={recentEvents}
             onHookClick={() => {}}
             onCursorMove={() => {}}
           />
@@ -645,7 +733,7 @@ export default function App() {
         </main>
       ) : (
         /* Active 3-Zone Bento Game Arena */
-        <main className="flex flex-1 min-h-0 gap-3 overflow-hidden p-2 sm:p-3.5">
+        <main className="flex flex-1 min-h-0 min-w-0 w-full gap-3 overflow-hidden p-2 sm:p-3.5">
           {/* Left Rail: Leaderboard + Hazards + Table Reactions */}
           <div className="hidden h-full w-[228px] shrink-0 md:block lg:w-[238px] xl:w-[248px]">
             <LeaderboardRail
@@ -657,7 +745,7 @@ export default function App() {
           </div>
 
           {/* Center Stage: Mobile Score Grid + Tilt-o-Meter + High-DPI Interactive Pine Canvas + Velvet Ornament Tray */}
-          <section className="editorial-card relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl">
+          <section className="editorial-card relative flex min-w-0 w-full flex-1 flex-col overflow-hidden rounded-2xl">
             {/* Compact Mobile Score Grid (<768px) in normal flex flow ABOVE canvas stage */}
             {room && (
               <div className="grid shrink-0 grid-cols-4 gap-1 border-b border-[#17302A]/10 bg-[#FCF9F2]/95 px-2 py-1 md:hidden">
@@ -700,7 +788,7 @@ export default function App() {
             )}
 
             {/* Interactive Pine Tree Canvas + Anchored Antique Brass Tilt-o-Meter */}
-            <div className="relative flex-1 min-h-0">
+            <div className="relative flex-1 min-h-0 min-w-0 w-full">
               {/* Antique Brass Tilt-o-Meter anchored top-center of canvas stage (zero overlap with mobile score grid) */}
               <div className="pointer-events-none absolute top-1.5 left-1/2 z-10 -translate-x-1/2 sm:top-2.5">
                 <TiltMeter
@@ -717,6 +805,7 @@ export default function App() {
                 dragging={dragging}
                 interactive={isPlaying}
                 lastEvent={lastEvent}
+                recentEvents={recentEvents}
                 onHookClick={handleHookClick}
                 onCursorMove={handleCursorMove}
                 onDragDropHook={handleDragDropHook}
@@ -724,7 +813,7 @@ export default function App() {
             </div>
 
             {/* Bottom 3-Slot Velvet Ornament Tray + Apex Topper */}
-            <div className="shrink-0 px-1.5 pb-1.5 pt-0.5 sm:px-3 sm:pb-3">
+            <div className="shrink-0 w-full min-w-0 px-1.5 pb-1.5 pt-0.5 sm:px-3 sm:pb-3">
               <VelvetTray
                 tray={
                   me?.tray ?? [
@@ -739,6 +828,7 @@ export default function App() {
                 topperUsed={me?.topperUsed ?? false}
                 solsticeRush={room?.solsticeRush ?? false}
                 disabled={!isPlaying}
+                clockOffsetMs={serverClockOffsetMs}
                 onSelectSlot={(idx) => setSelectedSlot(idx)}
                 onStartDrag={handleStartDrag}
                 onQuickHang={handleQuickHang}
@@ -791,6 +881,7 @@ export default function App() {
           }
           onPlayAgain={playAgain}
           onHostParty={handleHostParty}
+          onReturnHome={handleReturnHome}
           onSelectGalleryItem={(snap) => setSelectedEndSnapshot(snap)}
           onBackToMatchResult={() => setSelectedEndSnapshot(null)}
         />

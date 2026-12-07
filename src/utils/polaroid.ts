@@ -40,6 +40,41 @@ function truncateName(name: string, maxChars: number): string {
 }
 
 /**
+ * Preload the italic Fraunces + Mono + Sans faces used on the Polaroid canvas
+ * so the very first Polaroid export renders Fraunces italic instead of Georgia.
+ */
+export async function ensurePolaroidFontsLoaded(
+  timeoutMs = 300
+): Promise<void> {
+  if (typeof document === "undefined" || !document.fonts?.load) return;
+  try {
+    await Promise.race([
+      Promise.all([
+        document.fonts.load('italic 700 28px "Fraunces"'),
+        document.fonts.load('600 14px "JetBrains Mono"'),
+        document.fonts.load('500 16px "Plus Jakarta Sans"'),
+      ]),
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // Fall back safely to system fonts if Font Loading API rejects
+  }
+}
+
+/**
+ * Async wrapper that awaits Polaroid italic WebFont loading (with 300ms timeout)
+ * before rendering the Polaroid PNG data URL.
+ */
+export async function renderPolaroidDataUrlAsync(
+  snapshot: GallerySnapshot
+): Promise<string> {
+  await ensurePolaroidFontsLoaded(300);
+  return renderPolaroidDataUrl(snapshot);
+}
+
+/**
  * Render a crisp high-DPI Polaroid Keepsake PNG data URL from a GallerySnapshot.
  * Works completely client-side with zero external images.
  */

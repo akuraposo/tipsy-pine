@@ -13,7 +13,7 @@ import type {
   RoomMode,
   TrayOrnamentId,
 } from "../../shared/types.ts";
-import { predictTiltDelta } from "./physics.ts";
+import { predictTiltDelta } from "../../shared/physicsMath.ts";
 
 export interface BotMemory {
   nextActionAtMs: number;
@@ -61,7 +61,8 @@ function chooseBotMove(
   windTorque: number,
   topperUnlocked: boolean,
   topperClaimed: boolean,
-  isSolo: boolean
+  isSolo: boolean,
+  nowMs: number
 ): { slotIndex: number; hookId: string } | null {
   const absAngle = Math.abs(angleDeg);
   const effectiveTilt = angleDeg + angularVelDeg * 0.16;
@@ -105,8 +106,9 @@ function chooseBotMove(
   const readySlots = bot.tray
     .map((slot, idx) => ({ slot, idx }))
     .filter(
-      (item): item is { slot: { slotIndex: number; ornamentId: TrayOrnamentId; refillAtMs: null }; idx: number } =>
-        item.slot.ornamentId !== null && item.slot.refillAtMs === null
+      (item): item is { slot: { slotIndex: number; ornamentId: TrayOrnamentId; refillAtMs: number | null }; idx: number } =>
+        item.slot.ornamentId !== null &&
+        (item.slot.refillAtMs === null || nowMs >= item.slot.refillAtMs)
     );
   if (readySlots.length === 0) return null;
 
@@ -267,18 +269,28 @@ export function stepBots(
       }
     }
 
-    // Cancel stale queued move if hook was taken mid-glide or tree swings >18° into the lean
+    // Cancel stale queued move if hook was taken mid-glide, slot is cooling down, or tree swings >18° into the lean
     if (mem.pendingHookId !== null) {
       const hookTaken =
         Boolean(hooks[mem.pendingHookId]) ||
         (mem.pendingHookId === "APEX" && (topperClaimed || !topperUnlocked));
+      const queuedSlot =
+        mem.pendingSlotIndex !== null && mem.pendingSlotIndex >= 0
+          ? player.tray[mem.pendingSlotIndex]
+          : undefined;
+      const slotCoolingDown =
+        mem.pendingSlotIndex !== null &&
+        mem.pendingSlotIndex >= 0 &&
+        (!queuedSlot ||
+          queuedSlot.ornamentId === null ||
+          (queuedSlot.refillAtMs !== null && nowMs < queuedSlot.refillAtMs));
       const queuedHook = Object.hasOwn(HOOK_MAP, mem.pendingHookId)
         ? HOOK_MAP[mem.pendingHookId]
         : undefined;
       const unsafeLean =
         absAngle > 18 &&
         (!queuedHook || queuedHook.side === leanSign || queuedHook.apexOnly);
-      if (hookTaken || unsafeLean) {
+      if (hookTaken || slotCoolingDown || unsafeLean) {
         mem.pendingHookId = null;
         mem.pendingSlotIndex = null;
         player.selectedSlot = null;
@@ -298,17 +310,23 @@ export function stepBots(
         windTorque,
         topperUnlocked,
         topperClaimed,
-        isSolo
+        isSolo,
+        nowMs
       );
       if (move) {
-        const targetHook = BRANCH_HOOKS.find((h) => h.id === move.hookId);
+        const targetHook = Object.hasOwn(HOOK_MAP, move.hookId)
+          ? HOOK_MAP[move.hookId]
+          : undefined;
         if (targetHook) {
           mem.pendingHookId = move.hookId;
           mem.pendingSlotIndex = move.slotIndex;
           mem.targetX = targetHook.x;
           mem.targetY = targetHook.y;
-          player.selectedSlot = move.slotIndex >= 0 ? move.slotIndex : null;
+          player.selectedSlot = move.slotIndex;
         }
+      } else {
+        // Avoid re-evaluating chooseBotMove every 30Hz tick during the 450ms pre-plan window
+        mem.nextActionAtMs = Math.max(mem.nextActionAtMs, nowMs + 500);
       }
     }
 
