@@ -189,9 +189,13 @@ export function LeaderboardRail({
             </div>
           ) : (
             <div className="rounded-xl border border-dashed border-[#17302A]/14 bg-[#F6F1E7]/50 px-3 py-2 text-[11px] text-[#7A8A83]">
-              <span className="font-semibold text-[#475D56]">Tip:</span> Click or
-              drag an ornament onto any glowing brass hook. Higher boughs score
-              up to <span className="font-mono-tabular font-semibold">3×</span>!
+              <span className="font-semibold text-[#475D56]">Tip:</span> Click,
+              drag, or press{" "}
+              <kbd className="rounded bg-[#EBE3D3] px-1 font-mono-tabular text-[10px] font-semibold text-[#17302A]">
+                Enter
+              </kbd>{" "}
+              to hang an ornament. Higher boughs score up to{" "}
+              <span className="font-mono-tabular font-semibold">3×</span>!
             </div>
           )}
         </div>

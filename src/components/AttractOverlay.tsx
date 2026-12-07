@@ -19,7 +19,9 @@ function timeAgoLabel(ts: number): string {
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
-  return `${hrs}h ago`;
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
 }
 
 export function AttractOverlay({
@@ -193,7 +195,9 @@ export function AttractOverlay({
                   </div>
                   <div className="flex items-center gap-1 font-mono-tabular text-[10px] text-[#7A8A83]">
                     <span className="min-w-0 truncate">{item.winnerName}</span>
-                    <span className="shrink-0">· {timeAgoLabel(item.createdAt)}</span>
+                    <span className="shrink-0">
+                      · {item.isSeed ? "Studio Archive" : timeAgoLabel(item.createdAt)}
+                    </span>
                   </div>
                 </div>
               </button>

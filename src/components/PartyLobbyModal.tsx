@@ -245,7 +245,7 @@ export function PartyLobbyModal({
               <button
                 type="button"
                 onClick={onLeave}
-                className="text-center text-xs font-medium text-[#7A8A83] underline-offset-2 hover:text-[#17302A] hover:underline"
+                className="inline-flex min-h-[36px] w-full items-center justify-center rounded-full px-2.5 py-1.5 text-center text-xs font-medium text-[#475D56] underline-offset-2 transition-colors hover:bg-[#EBE3D3]/70 hover:text-[#17302A] hover:underline"
               >
                 Back to Lobby
               </button>

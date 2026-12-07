@@ -92,7 +92,10 @@ export function RoundEndModal({
           <div className="relative flex flex-col items-center justify-center border-b border-[#17302A]/12 bg-[#EFE7D8] p-5 md:border-r md:border-b-0">
             <span className="editorial-pill mb-3 inline-flex items-center gap-1.5 rounded-full bg-[#FCF9F2] px-3 py-1 text-[11px] font-semibold text-[#17302A]">
               <Sparkles className="h-3.5 w-3.5 text-[#C89B3C]" />
-              <span>Room {snapshot.roomCode} Keepsake</span>
+              <span>
+                Room {snapshot.roomCode}{" "}
+                {snapshot.isSeed ? "· Studio Archive" : "Keepsake"}
+              </span>
             </span>
 
             <div className="relative -rotate-2 transition-transform duration-300 hover:rotate-0">
@@ -345,6 +348,9 @@ export function RoundEndModal({
                       </div>
                       <div className="font-mono-tabular text-[10px] text-[#2E7D5B]">
                         +{item.winnerScore.toLocaleString()} pts
+                        {item.isSeed && (
+                          <span className="text-[#7A8A83]"> · Archive</span>
+                        )}
                       </div>
                     </div>
                   </button>

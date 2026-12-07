@@ -109,16 +109,30 @@ async function main() {
     assert.equal(telRes.status, 200);
     const telemetry = await telRes.json();
     assert.equal(telemetry.tickHz, 30);
-    assert.ok(Array.isArray(telemetry.rooms));
-    assert.ok(telemetry.rooms.some((r) => r.code === "ATTRACT"));
-    console.log("✓ GET /api/telemetry (rooms:", telemetry.rooms.length, ")");
+    assert.equal(telemetry.rooms, undefined);
+    assert.equal("rooms" in telemetry, false);
+    assert.ok(!JSON.stringify(telemetry).includes("ATTRACT"));
+    for (const key of [
+      "uptimeSec",
+      "activeRooms",
+      "activeSockets",
+      "totalMatchesCompleted",
+      "totalOrnamentsHung",
+      "tickHz",
+      "memoryRssMb",
+    ]) {
+      assert.equal(typeof telemetry[key], "number", `Expected ${key} to be number`);
+    }
+    console.log("✓ GET /api/telemetry is O(1) with zero room codes leaked");
 
     const galRes = await fetch(`${BASE_HTTP}/api/gallery`);
     assert.equal(galRes.status, 200);
     const gallery = await galRes.json();
     assert.ok(Array.isArray(gallery.items));
     assert.ok(gallery.items.length >= 3, "Expected 3 pre-seeded gallery trees");
-    console.log("✓ GET /api/gallery (seed items:", gallery.items.length, ")");
+    const seedCodes = gallery.items.filter((i) => i.isSeed).map((i) => i.roomCode);
+    assert.deepEqual(seedCodes, ["EX-01", "EX-02", "EX-03"]);
+    console.log("✓ GET /api/gallery (seed items:", seedCodes.join(", "), ")");
 
     // 2. Attract mode 30Hz state stream
     const attract = await connectWs("mode=attract");
@@ -131,24 +145,36 @@ async function main() {
       attractStates.length >= 10,
       `Expected >=10 30Hz state frames in 550ms, got ${attractStates.length}`
     );
-    for (let i = 1; i < attractStates.length; i++) {
-      assert.ok(
-        attractStates[i].tickSeq > attractStates[i - 1].tickSeq,
-        "Expected strictly monotonic tickSeq"
-      );
+    for (let i = 0; i < attractStates.length; i++) {
+      assert.equal(attractStates[i].telemetry.rooms, undefined);
+      assert.equal("rooms" in attractStates[i].telemetry, false);
+      if (i > 0) {
+        assert.ok(
+          attractStates[i].tickSeq > attractStates[i - 1].tickSeq,
+          "Expected strictly monotonic tickSeq"
+        );
+      }
     }
     await attract.close();
     console.log(
-      `✓ Attract Mode 30Hz WS stream (${attractStates.length} monotonic ticks in 550ms)`
+      `✓ Attract Mode 30Hz WS stream (${attractStates.length} monotonic ticks, O(1) telemetry)`
     );
 
-    // 3. Host Party Room + Ping/Pong + Start Match
+    // 3. Host Party Room + 5-char unpredictable code + Ping/Pong + Start Match
     const host = await connectWs("mode=host&name=Matt");
     const hostWelcome = await host.waitFor((m) => m.type === "welcome");
     assert.equal(hostWelcome.isHost, true);
     assert.equal(hostWelcome.mode, "party");
     const roomCode = hostWelcome.roomCode;
-    assert.equal(roomCode.length, 4);
+    assert.equal(roomCode.length, 5);
+    assert.match(roomCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/);
+    assert.notEqual(roomCode, "ATTRACT");
+
+    const host2 = await connectWs("mode=host&name=Control");
+    const host2Welcome = await host2.waitFor((m) => m.type === "welcome");
+    assert.match(host2Welcome.roomCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/);
+    assert.notEqual(host2Welcome.roomCode, roomCode);
+    await host2.close();
 
     const pingTs = Date.now();
     host.send({ type: "ping", clientTs: pingTs });
@@ -279,12 +305,39 @@ async function main() {
 
     await Promise.all([host.close(), guest.close()]);
 
+    // 6b. Mid-match 6s disconnect bot backfill check
+    const bfHost = await connectWs("mode=host&name=HostA");
+    const bfHostWelcome = await bfHost.waitFor((m) => m.type === "welcome");
+    const bfGuest = await connectWs(`mode=join&code=${bfHostWelcome.roomCode}&name=GuestB`);
+    await bfGuest.waitFor((m) => m.type === "welcome");
+    bfHost.send({ type: "start_match" });
+    await bfHost.waitFor(
+      (m) =>
+        m.type === "state" &&
+        m.room.phase === "playing" &&
+        m.room.players.filter((p) => !p.isBot).length === 2
+    );
+    await bfGuest.close();
+    const backfilledState = await bfHost.waitFor(
+      (m) =>
+        m.type === "state" &&
+        m.room.phase === "playing" &&
+        m.room.players.filter((p) => !p.isBot).length === 1 &&
+        m.room.players.filter((p) => p.isBot).length === 3,
+      8000
+    );
+    assert.equal(backfilledState.room.players.length, 4);
+    await bfHost.close();
+    console.log("✓ Mid-match 6s disconnect bot backfill verified");
+
     // 7. Reconnect with sessionToken + ZZZZ non-existent code + stale token guard + 2-human bot color uniqueness
     const reconnectToken = "verify-token-1012-reattach";
     const solo1 = await connectWs(`mode=solo&name=Tester&token=${reconnectToken}`);
     const solo1Welcome = await solo1.waitFor((m) => m.type === "welcome");
     assert.equal(solo1Welcome.mode, "solo");
     assert.equal(solo1Welcome.isHost, true);
+    assert.equal(solo1Welcome.roomCode.length, 5);
+    assert.match(solo1Welcome.roomCode, /^S[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/);
     await solo1.close();
 
     const soloReattach = await connectWs(
@@ -309,6 +362,11 @@ async function main() {
     assert.notEqual(invalidJoinWelcome.roomCode, "ATTRACT");
     await invalidJoin.close();
 
+    const shortCodeJoin = await connectWs("mode=join&code=AB&name=Shorty");
+    const shortCodeWelcome = await shortCodeJoin.waitFor((m) => m.type === "welcome");
+    assert.equal(shortCodeWelcome.roomCode.length, 5);
+    await shortCodeJoin.close();
+
     // Non-existent 4-letter code (ZZZZ) creates a clean party lobby with host
     const zzzzHost = await connectWs("mode=join&code=ZZZZ&name=Ada");
     const zzzzWelcome = await zzzzHost.waitFor((m) => m.type === "welcome");
@@ -325,7 +383,66 @@ async function main() {
     const playerColors = new Set(zzzzPlaying.room.players.map((p) => p.color));
     assert.equal(playerColors.size, 4, "Expected 4 unique mitten colors across humans + bots");
     await Promise.all([zzzzHost.close(), zzzzGuest.close()]);
-    console.log("✓ ZZZZ room creation, stale-token guard & 4-player color uniqueness verified");
+    console.log("✓ ZZZZ room creation, short-code guard & 4-player color uniqueness verified");
+
+    // 7b. MAX_ROOMS = 60 capacity cap + 0-human eviction + 1013 close code
+    const telBeforeCap = await (await fetch(`${BASE_HTTP}/api/telemetry`)).json();
+    const roomsNeededToCap = Math.max(0, 60 - telBeforeCap.activeRooms);
+    const capSockets = [];
+    for (let i = 0; i < roomsNeededToCap; i++) {
+      const c = await connectWs(`mode=host&name=Cap${i}`);
+      await c.waitFor((m) => m.type === "welcome");
+      capSockets.push(c);
+    }
+    // Now server is at MAX_ROOMS = 60 with all non-ATTRACT rooms having active humans
+    //Wait: earlier closed rooms (host, guest, solo1, etc.) are 0-human idle, so let's open until 1013 hits!
+    let capCloseInfo = null;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const probe = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`${BASE_WS}?mode=host&name=Overflow${attempt}`);
+        let welcomed = false;
+        const msgList = [];
+        ws.on("message", (raw) => {
+          const parsed = JSON.parse(raw.toString());
+          msgList.push(parsed);
+          if (parsed.type === "welcome") {
+            welcomed = true;
+            resolve({ welcomed: true, ws, msgList });
+          }
+        });
+        ws.on("close", (code, reason) => {
+          if (!welcomed) {
+            resolve({ welcomed: false, code, reason: reason.toString() });
+          }
+        });
+        ws.on("error", reject);
+      });
+      if (probe.welcomed) {
+        capSockets.push({
+          close: () =>
+            new Promise((res) => {
+              if (probe.ws.readyState === WebSocket.CLOSED) return res();
+              probe.ws.once("close", res);
+              probe.ws.close();
+            }),
+        });
+      } else {
+        capCloseInfo = probe;
+        break;
+      }
+    }
+    assert.ok(capCloseInfo, "Expected server to reject 61st active room with 1013");
+    assert.equal(capCloseInfo.code, 1013);
+    assert.equal(capCloseInfo.reason, "Server at capacity");
+
+    // Closing 1 active room makes it 0-human idle; next room creation evicts it and succeeds
+    await capSockets[0].close();
+    const afterEvict = await connectWs("mode=host&name=EvictOk");
+    const afterEvictWelcome = await afterEvict.waitFor((m) => m.type === "welcome");
+    assert.equal(afterEvictWelcome.roomCode.length, 5);
+    capSockets.push(afterEvict);
+    await Promise.all(capSockets.slice(1).map((c) => c.close()));
+    console.log("✓ MAX_ROOMS=60 cap (1013 Server at capacity) & 0-human eviction verified");
 
     // 8. Direct @netlify/server entrypoint smoke test (netlify/server/index.ts)
     await new Promise((resolve, reject) => {

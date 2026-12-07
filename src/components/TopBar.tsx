@@ -122,7 +122,7 @@ export function TopBar({
         <button
           type="button"
           onClick={onReturnHome}
-          className="group flex shrink-0 items-center gap-1.5 rounded-full pr-0.5 text-left whitespace-nowrap transition-opacity hover:opacity-85 sm:gap-2 sm:pr-1"
+          className="group flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full pr-0.5 text-left whitespace-nowrap transition-opacity hover:opacity-85 sm:gap-2 sm:pr-1"
           title="Return to Tipsy Pine lobby"
         >
           <PineBrandMark className="h-6 w-6 shrink-0 sm:h-7 sm:w-7" />
@@ -138,7 +138,7 @@ export function TopBar({
           <button
             type="button"
             onClick={onReturnHome}
-            className="hidden items-center gap-1 rounded-full border border-[#17302A]/14 bg-[#FCF9F2] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[#475D56] transition-colors hover:bg-[#EBE3D3] xl:inline-flex"
+            className="hidden min-h-[36px] items-center gap-1 rounded-full border border-[#17302A]/14 bg-[#FCF9F2] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-[#475D56] transition-colors hover:bg-[#EBE3D3] xl:inline-flex"
             title="Back to main screen"
           >
             <Home className="h-3.5 w-3.5 shrink-0" />

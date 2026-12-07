@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ORNAMENTS } from "../shared/constants.ts";
+import { BRANCH_HOOKS, ORNAMENTS } from "../shared/constants.ts";
 import type {
   GallerySnapshot,
   OrnamentId,
+  PlayerState,
   ReactionId,
   RoomSnapshot,
 } from "../shared/types.ts";
@@ -50,6 +51,64 @@ function buildFallbackSnapshot(room: RoomSnapshot): GallerySnapshot {
       playerColor: h.playerColor,
     })),
   };
+}
+
+function pickBestAvailableHook(
+  room: RoomSnapshot,
+  selectedSlot: number | null,
+  me: PlayerState | null
+): string | null {
+  if (
+    selectedSlot === -1 &&
+    room.topperUnlocked &&
+    !room.topperClaimed &&
+    !me?.topperUsed &&
+    !room.hooks["APEX"]
+  ) {
+    return "APEX";
+  }
+
+  const openHooks = BRANCH_HOOKS.filter(
+    (hook) => !hook.apexOnly && !room.hooks[hook.id]
+  );
+  if (openHooks.length === 0) return null;
+
+  const tilt = room.physics.angleDeg;
+  const absTilt = Math.abs(tilt);
+
+  // When leaning noticeably, choose the open hook that best counter-balances current trunk tilt θ
+  if (absTilt >= 1.0) {
+    const counterSign = tilt > 0 ? -1 : 1;
+    const counterHooks = openHooks.filter((hook) => hook.side === counterSign);
+    if (counterHooks.length > 0) {
+      counterHooks.sort((a, b) => {
+        const torqueA = Math.abs(a.x) * a.leverRadius;
+        const torqueB = Math.abs(b.x) * b.leverRadius;
+        const urgency = absTilt >= 10 ? 4 : 2;
+        const scoreA = torqueA * urgency + a.multiplier * 0.35;
+        const scoreB = torqueB * urgency + b.multiplier * 0.35;
+        return scoreB - scoreA;
+      });
+      return counterHooks[0].id;
+    }
+
+    // Fallback if only same-side hooks remain: minimize extra tilt torque, tie-break by multiplier
+    openHooks.sort((a, b) => {
+      const torqueA = Math.abs(a.x) * a.leverRadius;
+      const torqueB = Math.abs(b.x) * b.leverRadius;
+      if (Math.abs(torqueA - torqueB) > 0.01) return torqueA - torqueB;
+      return b.multiplier - a.multiplier;
+    });
+    return openHooks[0].id;
+  }
+
+  // Near-upright: prefer high-multiplier hooks near center that gently oppose residual tilt
+  openHooks.sort((a, b) => {
+    const scoreA = a.multiplier - Math.abs(a.x) * 0.5 - tilt * a.x * 0.3;
+    const scoreB = b.multiplier - Math.abs(b.x) * 0.5 - tilt * b.x * 0.3;
+    return scoreB - scoreA;
+  });
+  return openHooks[0].id;
 }
 
 export default function App() {
@@ -243,7 +302,55 @@ export default function App() {
     };
   }, [isDragging]);
 
-  // Keyboard shortcuts: Escape closes modals/drawers/drags; 1/2/3 slots, T topper, M mute
+  const handleQuickHang = useCallback(() => {
+    if (mode === "attract" || room?.phase !== "playing" || !me) return;
+    if (previewSnapshot || telemetryDrawerOpen) return;
+
+    const now = Date.now();
+    let activeSlot: number | null = selectedSlot;
+
+    if (activeSlot === -1) {
+      if (!room.topperUnlocked || room.topperClaimed || me.topperUsed) {
+        activeSlot = null;
+      }
+    } else if (activeSlot !== null) {
+      const slot = me.tray.find((s) => s.slotIndex === activeSlot);
+      const isReady =
+        slot &&
+        slot.ornamentId !== null &&
+        (slot.refillAtMs === null || slot.refillAtMs <= now);
+      if (!isReady) {
+        activeSlot = null;
+      }
+    }
+
+    if (activeSlot === null) {
+      const fallback = me.tray.find(
+        (s) =>
+          s.ornamentId !== null &&
+          (s.refillAtMs === null || s.refillAtMs <= now)
+      );
+      if (!fallback) return;
+      activeSlot = fallback.slotIndex;
+      setSelectedSlot(fallback.slotIndex);
+    }
+
+    const bestHookId = pickBestAvailableHook(room, activeSlot, me);
+    if (!bestHookId) return;
+
+    soundEngine.unlock();
+    placeOrnament(activeSlot, bestHookId);
+  }, [
+    mode,
+    room,
+    me,
+    previewSnapshot,
+    telemetryDrawerOpen,
+    selectedSlot,
+    placeOrnament,
+  ]);
+
+  // Keyboard shortcuts: Escape closes modals/drawers/drags; 1/2/3 slots, T topper, Enter/Space quick-hang, M mute
   useEffect(() => {
     const isEditableElement = (el: EventTarget | Element | null): boolean => {
       if (!el || !(el instanceof HTMLElement)) return false;
@@ -253,6 +360,11 @@ export default function App() {
         el instanceof HTMLSelectElement ||
         el.isContentEditable
       );
+    };
+
+    const isFocusedButtonOrLink = (el: EventTarget | Element | null): boolean => {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      return Boolean(el.closest("button, a, [role='button'], [role='link']"));
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -317,6 +429,13 @@ export default function App() {
           !me?.topperUsed
         ) {
           setSelectedSlot(-1);
+        } else if (
+          (e.key === "Enter" || e.key === " " || e.code === "Space") &&
+          !isFocusedButtonOrLink(e.target) &&
+          !isFocusedButtonOrLink(document.activeElement)
+        ) {
+          e.preventDefault();
+          handleQuickHang();
         }
       }
     };
@@ -328,6 +447,7 @@ export default function App() {
     previewSnapshot,
     selectedEndSnapshot,
     handleToggleMute,
+    handleQuickHang,
     mode,
     room,
     me,
@@ -617,6 +737,7 @@ export default function App() {
                 disabled={!isPlaying}
                 onSelectSlot={(idx) => setSelectedSlot(idx)}
                 onStartDrag={handleStartDrag}
+                onQuickHang={handleQuickHang}
               />
             </div>
           </section>

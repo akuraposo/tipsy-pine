@@ -1,13 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import {
   BARNABY_TRIGGER_SEC,
   BOT_PROFILES,
+  DISCONNECT_BOT_BACKFILL_MS,
   DT,
   HOOK_MAP,
   IDLE_ROOM_PRUNE_MS,
   MATCH_DURATION_SEC,
+  MAX_ROOMS,
   ORNAMENTS,
-  PARTY_CODE_WORDS,
   PHYSICS_PARAMS,
   PICKLE_MIDNIGHT_BONUS,
   PLAYER_PALETTE,
@@ -54,6 +55,7 @@ export interface SocketLike {
 }
 
 const WS_OPEN = 1;
+const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 interface RoomState {
   code: string;
@@ -74,6 +76,7 @@ interface RoomState {
   hooks: Record<string, HungOrnament>;
   players: PlayerState[];
   botMemories: Map<string, BotMemory>;
+  disconnectedAtMsByPlayer: Map<string, number>;
   activeHazards: ActiveHazard[];
   porchDraftTriggered: boolean;
   porchDraftDir: -1 | 1;
@@ -125,7 +128,7 @@ function sanitizeRoomCode(raw: string | null): string {
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "")
     .slice(0, 8);
-  return cleaned.length >= 2 ? cleaned : "";
+  return cleaned.length >= 4 ? cleaned : "";
 }
 
 export class TipsyServerCore {
@@ -175,16 +178,7 @@ export class TipsyServerCore {
     };
   }
 
-  getTelemetry(includeRooms = true): ServerTelemetry {
-    const roomsList = includeRooms
-      ? Array.from(this.rooms.values()).map((r) => ({
-          code: r.code,
-          phase: r.phase,
-          players: r.players.length,
-          angleDeg: Number(radToDeg(r.physics.angleRad).toFixed(1)),
-        }))
-      : undefined;
-
+  getTelemetry(): ServerTelemetry {
     return {
       uptimeSec: Math.floor((Date.now() - this.startedAtMs) / 1000),
       activeRooms: this.rooms.size,
@@ -197,7 +191,6 @@ export class TipsyServerCore {
         typeof process.memoryUsage === "function"
           ? Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1))
           : 0,
-      ...(roomsList ? { rooms: roomsList } : {}),
     };
   }
 
@@ -233,7 +226,7 @@ export class TipsyServerCore {
     }
 
     if (pathname === "/api/health" && req.method === "GET") {
-      const telemetry = this.getTelemetry(false);
+      const telemetry = this.getTelemetry();
       return new Response(
         JSON.stringify({
           ok: true,
@@ -250,7 +243,7 @@ export class TipsyServerCore {
     }
 
     if (pathname === "/api/telemetry" && req.method === "GET") {
-      return new Response(JSON.stringify(this.getTelemetry(true)), {
+      return new Response(JSON.stringify(this.getTelemetry()), {
         status: 200,
         headers,
       });
@@ -319,10 +312,15 @@ export class TipsyServerCore {
           playerId = match.id;
           isHost = match.isHost;
           match.connected = true;
+          room.disconnectedAtMsByPlayer.delete(match.id);
           room.lastHumanActivityMs = now;
         }
       }
       if (!room) {
+        if (!this.ensureRoomCapacity()) {
+          socket.close(1013, "Server at capacity");
+          return;
+        }
         const code = this.generateRoomCode("S");
         const playerName = sanitizeName(rawName, "You");
         room = this.createGameRoom(code, "solo", "playing");
@@ -346,10 +344,15 @@ export class TipsyServerCore {
           playerId = match.id;
           isHost = match.isHost;
           match.connected = true;
+          room.disconnectedAtMsByPlayer.delete(match.id);
           room.lastHumanActivityMs = now;
         }
       }
       if (!room) {
+        if (!this.ensureRoomCapacity()) {
+          socket.close(1013, "Server at capacity");
+          return;
+        }
         const code = this.generateRoomCode();
         const playerName = sanitizeName(rawName, "Host");
         room = this.createGameRoom(code, "party", "lobby");
@@ -373,6 +376,10 @@ export class TipsyServerCore {
       room = targetCode ? this.rooms.get(targetCode) : undefined;
 
       if (!room) {
+        if (!this.ensureRoomCapacity()) {
+          socket.close(1013, "Server at capacity");
+          return;
+        }
         const fallbackCode = targetCode || this.generateRoomCode();
         room = this.createGameRoom(fallbackCode, "party", "lobby");
       }
@@ -386,6 +393,7 @@ export class TipsyServerCore {
         );
         if (existingPlayer) {
           existingPlayer.connected = true;
+          room.disconnectedAtMsByPlayer.delete(existingPlayer.id);
           playerId = existingPlayer.id;
           isHost = existingPlayer.isHost;
         }
@@ -457,7 +465,7 @@ export class TipsyServerCore {
       tickSeq: this.tickSeq,
       serverTs: Date.now(),
       room: this.toRoomSnapshot(room),
-      telemetry: this.getTelemetry(true),
+      telemetry: this.getTelemetry(),
     });
 
     this.sendToSocket(socket, {
@@ -618,6 +626,9 @@ export class TipsyServerCore {
       const player = room.players.find((p) => p.id === session.playerId);
       if (player) {
         player.connected = false;
+        if (!player.isBot && room.mode !== "attract") {
+          room.disconnectedAtMsByPlayer.set(player.id, Date.now());
+        }
       }
     }
     room.lastHumanActivityMs = Date.now();
@@ -774,20 +785,12 @@ export class TipsyServerCore {
     for (const [code, room] of this.rooms.entries()) {
       const roomSockets = this.countRoomSockets(code);
 
-      // Prune idle non-attract rooms with no connected human sockets after 120s
+      // Pause 30Hz physics/bot ticking immediately on 0-human rooms and prune after 30s idle
       if (room.mode !== "attract") {
-        if (
-          roomSockets === 0 &&
-          now - room.lastHumanActivityMs > IDLE_ROOM_PRUNE_MS
-        ) {
-          this.rooms.delete(code);
-          for (const [token, mapping] of this.tokenToPlayer.entries()) {
-            if (mapping.roomCode === code) {
-              this.tokenToPlayer.delete(token);
-            }
-          }
-          for (const p of room.players) {
-            this.lastReactAtByPlayer.delete(p.id);
+        const humanSockets = this.countConnectedHumanSockets(code);
+        if (humanSockets === 0) {
+          if (now - room.lastHumanActivityMs > IDLE_ROOM_PRUNE_MS) {
+            this.deleteRoom(code);
           }
           continue;
         }
@@ -815,6 +818,7 @@ export class TipsyServerCore {
   }
 
   private stepPlayingRoom(room: RoomState, nowMs: number, dt: number): void {
+    this.backfillDisconnectedPlayers(room, nowMs);
     room.timeRemainingSec = Math.max(0, room.timeRemainingSec - dt);
 
     // Refill expired tray slots
@@ -939,7 +943,8 @@ export class TipsyServerCore {
       room.topperClaimed,
       nowMs,
       dt,
-      radToDeg(room.physics.angularVelRad)
+      radToDeg(room.physics.angularVelRad),
+      room.mode
     );
 
     for (const action of room.timeRemainingSec > 0 ? botOutputs.placements : []) {
@@ -1145,6 +1150,7 @@ export class TipsyServerCore {
       hooks: {},
       players: [],
       botMemories: new Map(),
+      disconnectedAtMsByPlayer: new Map(),
       activeHazards: [],
       porchDraftTriggered: false,
       porchDraftDir: 1,
@@ -1179,6 +1185,7 @@ export class TipsyServerCore {
     room.solsticeBellDir = 1;
     room.endedAtMs = null;
     room.lastHumanActivityMs = nowMs;
+    room.disconnectedAtMsByPlayer.clear();
 
     let botIdx = 0;
     for (const p of room.players) {
@@ -1191,7 +1198,10 @@ export class TipsyServerCore {
       p.selectedSlot = null;
       p.tray = createInitialTray();
       if (p.isBot) {
-        room.botMemories.set(p.id, createBotMemory(nowMs, botIdx));
+        room.botMemories.set(
+          p.id,
+          createBotMemory(nowMs, botIdx, room.mode === "solo")
+        );
         botIdx += 1;
       }
     }
@@ -1282,7 +1292,10 @@ export class TipsyServerCore {
         topperUsed: false,
       };
       room.players.push(bot);
-      room.botMemories.set(bot.id, createBotMemory(nowMs, botCounter));
+      room.botMemories.set(
+        bot.id,
+        createBotMemory(nowMs, botCounter, room.mode === "solo")
+      );
       existingNames.add(profile.name);
       usedColors.add(color);
       botCounter += 1;
@@ -1290,24 +1303,160 @@ export class TipsyServerCore {
   }
 
   private generateRoomCode(prefix?: string): string {
-    if (!prefix) {
-      for (const word of PARTY_CODE_WORDS) {
-        if (!this.rooms.has(word)) return word;
+    const cleanPrefix = prefix ?? "";
+    for (let attempt = 0; attempt < 200; attempt++) {
+      let code = cleanPrefix;
+      while (code.length < 5) {
+        code += ROOM_CODE_ALPHABET[randomInt(0, ROOM_CODE_ALPHABET.length)];
+      }
+      if (code !== "ATTRACT" && !this.rooms.has(code)) {
+        return code;
       }
     }
-    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-    for (let attempt = 0; attempt < 50; attempt++) {
-      let code = prefix ?? "";
-      while (code.length < 4) {
-        code += alphabet[Math.floor(Math.random() * alphabet.length)];
+    let fallback = "";
+    do {
+      fallback = cleanPrefix;
+      while (fallback.length < 6) {
+        fallback += ROOM_CODE_ALPHABET[randomInt(0, ROOM_CODE_ALPHABET.length)];
       }
-      if (!this.rooms.has(code)) return code;
-    }
-    let fallback = `${prefix ?? "P"}${Math.floor(100 + Math.random() * 899)}`;
-    while (this.rooms.has(fallback)) {
-      fallback = `${prefix ?? "P"}${Math.floor(1000 + Math.random() * 8999)}`;
-    }
+    } while (fallback === "ATTRACT" || this.rooms.has(fallback));
     return fallback;
+  }
+
+  private ensureRoomCapacity(): boolean {
+    if (this.rooms.size < MAX_ROOMS) return true;
+
+    let oldestCode: string | null = null;
+    let oldestActivityMs = Infinity;
+    for (const [code, room] of this.rooms.entries()) {
+      if (room.mode === "attract") continue;
+      if (this.countConnectedHumanSockets(code) > 0) continue;
+      if (room.lastHumanActivityMs < oldestActivityMs) {
+        oldestActivityMs = room.lastHumanActivityMs;
+        oldestCode = code;
+      }
+    }
+
+    if (oldestCode) {
+      this.deleteRoom(oldestCode);
+    }
+    return this.rooms.size < MAX_ROOMS;
+  }
+
+  private deleteRoom(code: string): void {
+    const room = this.rooms.get(code);
+    if (!room) return;
+    this.rooms.delete(code);
+
+    for (const [token, mapping] of this.tokenToPlayer.entries()) {
+      if (mapping.roomCode === code) {
+        this.tokenToPlayer.delete(token);
+      }
+    }
+    for (const p of room.players) {
+      this.lastReactAtByPlayer.delete(p.id);
+    }
+    for (const [socket, session] of this.socketSessions.entries()) {
+      if (session.roomCode === code) {
+        this.socketSessions.delete(socket);
+        try {
+          if (socket.readyState === WS_OPEN) {
+            socket.close(1000, "Room closed");
+          }
+        } catch {
+          // Ignore already-closed socket
+        }
+      }
+    }
+  }
+
+  private backfillDisconnectedPlayers(room: RoomState, nowMs: number): void {
+    if (room.mode === "attract" || room.disconnectedAtMsByPlayer.size === 0) {
+      return;
+    }
+    if (this.countConnectedHumanSockets(room.code) === 0) {
+      return;
+    }
+
+    for (const [playerId, disconnectedAtMs] of room.disconnectedAtMsByPlayer.entries()) {
+      if (nowMs - disconnectedAtMs < DISCONNECT_BOT_BACKFILL_MS) {
+        continue;
+      }
+      room.disconnectedAtMsByPlayer.delete(playerId);
+      const player = room.players.find((p) => p.id === playerId);
+      if (!player || player.isBot || player.connected) {
+        continue;
+      }
+      this.convertPlayerSeatToBot(room, player, nowMs);
+    }
+  }
+
+  private convertPlayerSeatToBot(
+    room: RoomState,
+    player: PlayerState,
+    nowMs: number
+  ): void {
+    const usedNames = new Set(room.players.map((p) => p.name));
+    const usedPersonas = new Set(
+      room.players
+        .filter((p) => p.isBot && p.botPersona)
+        .map((p) => p.botPersona!)
+    );
+    const profile =
+      BOT_PROFILES.find(
+        (b) => !usedPersonas.has(b.persona) && !usedNames.has(b.name)
+      ) ??
+      BOT_PROFILES.find((b) => !usedNames.has(b.name)) ??
+      BOT_PROFILES[0];
+
+    const wasHost = player.isHost;
+    player.isBot = true;
+    player.botPersona = profile.persona;
+    player.name = usedNames.has(profile.name)
+      ? `${profile.name} Bot`
+      : profile.name;
+    player.connected = true;
+    player.isHost = false;
+
+    for (const hung of Object.values(room.hooks)) {
+      if (hung.playerId === player.id) {
+        hung.playerName = player.name;
+      }
+    }
+
+    if (wasHost) {
+      const nextHost = room.players.find((p) => !p.isBot && p.connected);
+      if (nextHost) {
+        nextHost.isHost = true;
+        for (const session of this.socketSessions.values()) {
+          if (session.roomCode === room.code && session.playerId === nextHost.id) {
+            session.isHost = true;
+          }
+        }
+      }
+    }
+
+    for (const [token, mapping] of this.tokenToPlayer.entries()) {
+      if (mapping.roomCode === room.code && mapping.playerId === player.id) {
+        this.tokenToPlayer.delete(token);
+      }
+    }
+
+    const botIndex = Math.max(0, room.players.filter((p) => p.isBot).length - 1);
+    room.botMemories.set(
+      player.id,
+      createBotMemory(nowMs, botIndex, room.mode === "solo")
+    );
+  }
+
+  private countConnectedHumanSockets(roomCode: string): number {
+    let count = 0;
+    for (const session of this.socketSessions.values()) {
+      if (session.roomCode === roomCode && session.playerId !== null) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   private toRoomSnapshot(room: RoomState): RoomSnapshot {
@@ -1354,7 +1503,7 @@ export class TipsyServerCore {
       tickSeq: this.tickSeq,
       serverTs: nowMs,
       room: this.toRoomSnapshot(room),
-      telemetry: this.getTelemetry(true),
+      telemetry: this.getTelemetry(),
     } satisfies ServerMessage);
 
     for (const [socket, session] of this.socketSessions.entries()) {

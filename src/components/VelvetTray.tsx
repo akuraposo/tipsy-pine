@@ -18,6 +18,7 @@ interface VelvetTrayProps {
     clientX: number,
     clientY: number
   ) => void;
+  onQuickHang?: () => void;
 }
 
 const TRAY_DISPLAY_NAMES: Record<OrnamentId, string> = {
@@ -34,7 +35,7 @@ const TRAY_MOBILE_NAMES: Record<OrnamentId, string> = {
   glass_bauble: "Bauble",
   copper_bell: "Bell",
   glass_pickle: "Pickle",
-  nutcracker: "Nutcrk",
+  nutcracker: "Cracker",
   topper: "Topper",
 };
 
@@ -48,6 +49,7 @@ export function VelvetTray({
   disabled,
   onSelectSlot,
   onStartDrag,
+  onQuickHang,
 }: VelvetTrayProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const currentNowMs = Math.max(nowMs, Date.now());
@@ -72,13 +74,27 @@ export function VelvetTray({
   const topperSelected = selectedSlot === -1 && topperReady;
   const topperDef = ORNAMENTS.topper;
 
+  const selectedReadyDef = (() => {
+    if (disabled) return null;
+    if (topperSelected) return topperDef;
+    const activeSlot = tray.find((s) => s.slotIndex === selectedSlot);
+    if (!activeSlot?.ornamentId) return null;
+    const isRefilling =
+      activeSlot.refillAtMs !== null && activeSlot.refillAtMs > currentNowMs;
+    if (isRefilling) return null;
+    return ORNAMENTS[activeSlot.ornamentId];
+  })();
+
+  const canQuickHang = Boolean(selectedReadyDef && onQuickHang && !disabled);
+
   return (
     <div
       role="group"
       aria-label="Ornament tray"
-      className="editorial-card-raised mx-auto flex w-full max-w-[740px] items-stretch gap-1 rounded-2xl p-1 sm:gap-2 sm:p-2 xl:gap-2.5 xl:p-2.5"
+      className="editorial-card-raised mx-auto flex w-full max-w-[740px] flex-col gap-1 rounded-2xl p-1 sm:gap-1.5 sm:p-2 xl:p-2.5"
     >
-      {/* 3 Tray Slots */}
+      <div className="flex w-full items-stretch gap-1 sm:gap-2 xl:gap-2.5">
+        {/* 3 Tray Slots */}
       {tray.map((slot) => {
         const def = slot.ornamentId ? ORNAMENTS[slot.ornamentId] : null;
         const remainingMs =
@@ -278,6 +294,31 @@ export function VelvetTray({
               : "Unlocks T-15s"}
         </span>
       </button>
+      </div>
+
+      {/* Subtle Keyboard & Screen-Reader Quick-Hang Bar */}
+      {onQuickHang && (
+        <div className="sr-only focus-within:not-sr-only focus-within:flex focus-within:items-center focus-within:justify-between focus-within:gap-2 focus-within:border-t focus-within:border-[#17302A]/10 focus-within:px-1 focus-within:pt-1 sm:not-sr-only sm:flex sm:items-center sm:justify-between sm:gap-2 sm:border-t sm:border-[#17302A]/10 sm:px-1 sm:pt-1.5">
+          <span className="truncate font-mono-tabular text-[10px] text-[#475D56]">
+            Keys 1–3 · T Topper · Enter/Space hangs on best balance hook
+          </span>
+          <button
+            type="button"
+            disabled={!canQuickHang}
+            onClick={onQuickHang}
+            aria-label={
+              selectedReadyDef
+                ? selectedReadyDef.id === "topper"
+                  ? "Hang Brass Star Topper on Apex Spire (Enter)"
+                  : `Hang ${selectedReadyDef.name} on best balancing hook (Enter)`
+                : "Select a ready ornament to hang (Enter)"
+            }
+            className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full border border-[#17302A]/18 bg-[#17302A] px-3 py-1 text-[11px] font-semibold whitespace-nowrap text-[#F6F1E7] transition-colors hover:bg-[#23473D] disabled:cursor-not-allowed disabled:border-[#17302A]/10 disabled:bg-[#EBE3D3] disabled:text-[#7A8A83]"
+          >
+            <span>Hang (Enter)</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

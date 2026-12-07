@@ -4,13 +4,13 @@ import type { GallerySnapshot } from "../../shared/types.ts";
 const SEED_SNAPSHOTS: GallerySnapshot[] = [
   {
     id: "seed-yule-1",
-    roomCode: "YULE",
+    roomCode: "EX-01",
     outcome: "standing",
     finalAngleDeg: 11.4,
     winnerName: "Ingrid",
     winnerScore: 485,
     topplerName: null,
-    caption: "STILL STANDING! · Room YULE · +120 Solstice Bonus",
+    caption: "STILL STANDING! · Room EX-01 · +120 Solstice Bonus",
     createdAt: Date.now() - 1000 * 60 * 18,
     isSeed: true,
     hooks: [
@@ -26,13 +26,13 @@ const SEED_SNAPSHOTS: GallerySnapshot[] = [
   },
   {
     id: "seed-pine-2",
-    roomCode: "PINE",
+    roomCode: "EX-02",
     outcome: "timber",
     finalAngleDeg: 30.4,
     winnerName: "Soren",
     winnerScore: 310,
     topplerName: "Bramble",
-    caption: "TIMBER! at +30.4° · Room PINE · Toppler: Bramble",
+    caption: "TIMBER! at +30.4° · Room EX-02 · Toppler: Bramble",
     createdAt: Date.now() - 1000 * 60 * 11,
     isSeed: true,
     hooks: [
@@ -47,13 +47,13 @@ const SEED_SNAPSHOTS: GallerySnapshot[] = [
   },
   {
     id: "seed-noel-3",
-    roomCode: "NOEL",
+    roomCode: "EX-03",
     outcome: "standing",
     finalAngleDeg: -16.8,
     winnerName: "Astrid",
     winnerScore: 640,
     topplerName: null,
-    caption: "STILL STANDING! · Room NOEL · Brass Star Apex!",
+    caption: "STILL STANDING! · Room EX-03 · Brass Star Apex!",
     createdAt: Date.now() - 1000 * 60 * 4,
     isSeed: true,
     hooks: [

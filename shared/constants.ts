@@ -20,7 +20,9 @@ export const TIMBER_COLLAPSE_DEG = 30.0;
 export const TRAY_REFILL_COOLDOWN_MS = 1200;
 export const SOLSTICE_SURVIVAL_BONUS = 120;
 export const PICKLE_MIDNIGHT_BONUS = 80;
-export const IDLE_ROOM_PRUNE_MS = 120_000;
+export const IDLE_ROOM_PRUNE_MS = 30_000;
+export const DISCONNECT_BOT_BACKFILL_MS = 6_000;
+export const MAX_ROOMS = 60;
 export const GALLERY_MAX_ITEMS = 16;
 
 export const PHYSICS_PARAMS = {
@@ -193,23 +195,4 @@ export const BOT_PROFILES: BotProfile[] = [
     minIntervalMs: 2700,
     maxIntervalMs: 4100,
   },
-];
-
-export const PARTY_CODE_WORDS = [
-  "PINE",
-  "YULE",
-  "NOEL",
-  "GLOG",
-  "SNOW",
-  "STAR",
-  "BELL",
-  "TWIG",
-  "JULE",
-  "BARK",
-  "MIST",
-  "CONE",
-  "WREH",
-  "KNIT",
-  "SLED",
-  "FIRS",
 ];

@@ -162,13 +162,16 @@ export function TelemetryDrawer({
                   {normDeg.toFixed(1)}°
                 </div>
                 <div
-                  className={`text-[9px] font-semibold uppercase tracking-wide ${
+                  className={`w-full truncate text-[9px] font-semibold uppercase tracking-wide ${
                     item.outcome === "timber"
                       ? "text-[#C84630]"
                       : "text-[#2E7D5B]"
                   }`}
                 >
                   {item.outcome === "timber" ? "TIMBER" : "STANDING"}
+                  {item.isSeed && (
+                    <span className="text-[#7A8A83]"> · ARCHIVE</span>
+                  )}
                 </div>
               </button>
             );

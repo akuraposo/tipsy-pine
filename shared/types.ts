@@ -135,13 +135,6 @@ export interface RoomSnapshot {
   activeHazards: ActiveHazard[];
 }
 
-export interface TelemetryRoomSummary {
-  code: string;
-  phase: RoomPhase;
-  players: number;
-  angleDeg: number;
-}
-
 export interface ServerTelemetry {
   uptimeSec: number;
   activeRooms: number;
@@ -150,7 +143,6 @@ export interface ServerTelemetry {
   totalOrnamentsHung: number;
   tickHz: number;
   memoryRssMb: number;
-  rooms?: TelemetryRoomSummary[];
 }
 
 export interface GalleryHookSnap {
