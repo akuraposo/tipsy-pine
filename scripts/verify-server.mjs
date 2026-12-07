@@ -45,6 +45,14 @@ function connectWs(query) {
       for (const fn of listeners) fn(msg);
     });
 
+    let closedCode = null;
+    const closeListeners = new Set();
+    ws.on("close", (code) => {
+      closedCode = code;
+      for (const fn of closeListeners) fn(code);
+      closeListeners.clear();
+    });
+
     ws.on("open", () => {
       resolve({
         ws,
@@ -65,6 +73,20 @@ function connectWs(query) {
               }
             }
             listeners.add(onMsg);
+          });
+        },
+        waitForClose(timeoutMs = 4000) {
+          if (closedCode !== null) return Promise.resolve(closedCode);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => {
+              closeListeners.delete(onClose);
+              rej(new Error("Timed out waiting for WebSocket close"));
+            }, timeoutMs);
+            function onClose(code) {
+              clearTimeout(timer);
+              res(code);
+            }
+            closeListeners.add(onClose);
           });
         },
         send(obj) {
@@ -298,10 +320,11 @@ async function main() {
     console.log("✓ Adversarial WS fuzzing & XSS name sanitization verified:", updatedGuest.name);
 
     const attractHijack = await connectWs("mode=join&code=ATTRACT&name=Hijacker");
-    const hijackWelcome = await attractHijack.waitFor((m) => m.type === "welcome");
-    assert.notEqual(hijackWelcome.roomCode, "ATTRACT");
-    await attractHijack.close();
-    console.log("✓ ATTRACT room join-hijack guard verified (routed to", hijackWelcome.roomCode + ")");
+    const hijackErr = await attractHijack.waitFor((m) => m.type === "error");
+    assert.equal(hijackErr.code, "room_not_found");
+    const hijackCloseCode = await attractHijack.waitForClose();
+    assert.equal(hijackCloseCode, 4004);
+    console.log("✓ ATTRACT room join-hijack guard verified (4004 room_not_found)");
 
     await Promise.all([host.close(), guest.close()]);
 
@@ -357,33 +380,36 @@ async function main() {
     await backAttract.close();
 
     const invalidJoin = await connectWs(`mode=join&code=---&name=Tester&token=${reconnectToken}`);
-    const invalidJoinWelcome = await invalidJoin.waitFor((m) => m.type === "welcome");
-    assert.notEqual(invalidJoinWelcome.roomCode, solo1Welcome.roomCode);
-    assert.notEqual(invalidJoinWelcome.roomCode, "ATTRACT");
-    await invalidJoin.close();
+    const invalidErr = await invalidJoin.waitFor((m) => m.type === "error");
+    assert.equal(invalidErr.code, "room_not_found");
+    assert.equal(await invalidJoin.waitForClose(), 4004);
 
     const shortCodeJoin = await connectWs("mode=join&code=AB&name=Shorty");
-    const shortCodeWelcome = await shortCodeJoin.waitFor((m) => m.type === "welcome");
-    assert.equal(shortCodeWelcome.roomCode.length, 5);
-    await shortCodeJoin.close();
+    const shortErr = await shortCodeJoin.waitFor((m) => m.type === "error");
+    assert.equal(shortErr.code, "room_not_found");
+    assert.equal(await shortCodeJoin.waitForClose(), 4004);
 
-    // Non-existent 4-letter code (ZZZZ) creates a clean party lobby with host
-    const zzzzHost = await connectWs("mode=join&code=ZZZZ&name=Ada");
-    const zzzzWelcome = await zzzzHost.waitFor((m) => m.type === "welcome");
-    assert.equal(zzzzWelcome.roomCode, "ZZZZ");
-    assert.equal(zzzzWelcome.mode, "party");
-    assert.equal(zzzzWelcome.isHost, true);
+    // Non-existent room code (ZZZZ) cleanly rejects with room_not_found (4004) instead of silently creating a room
+    const zzzzJoin = await connectWs("mode=join&code=ZZZZ&name=Ada");
+    const zzzzErr = await zzzzJoin.waitFor((m) => m.type === "error");
+    assert.equal(zzzzErr.code, "room_not_found");
+    assert.equal(await zzzzJoin.waitForClose(), 4004);
 
-    const zzzzGuest = await connectWs("mode=join&code=ZZZZ&name=Linus");
-    await zzzzGuest.waitFor((m) => m.type === "welcome");
-    zzzzHost.send({ type: "start_match" });
-    const zzzzPlaying = await zzzzHost.waitFor(
+    // Real hosted party room verifies 4-player unique mitten colors across humans + bots
+    const colorHost = await connectWs("mode=host&name=Ada");
+    const colorHostWelcome = await colorHost.waitFor((m) => m.type === "welcome");
+    assert.equal(colorHostWelcome.mode, "party");
+    assert.equal(colorHostWelcome.isHost, true);
+    const colorGuest = await connectWs(`mode=join&code=${colorHostWelcome.roomCode}&name=Linus`);
+    await colorGuest.waitFor((m) => m.type === "welcome");
+    colorHost.send({ type: "start_match" });
+    const colorPlaying = await colorHost.waitFor(
       (m) => m.type === "state" && m.room.phase === "playing" && m.room.players.length === 4
     );
-    const playerColors = new Set(zzzzPlaying.room.players.map((p) => p.color));
+    const playerColors = new Set(colorPlaying.room.players.map((p) => p.color));
     assert.equal(playerColors.size, 4, "Expected 4 unique mitten colors across humans + bots");
-    await Promise.all([zzzzHost.close(), zzzzGuest.close()]);
-    console.log("✓ ZZZZ room creation, short-code guard & 4-player color uniqueness verified");
+    await Promise.all([colorHost.close(), colorGuest.close()]);
+    console.log("✓ room_not_found (4004) on invalid/unknown codes & 4-player color uniqueness verified");
 
     // 7b. MAX_ROOMS = 60 capacity cap + 0-human eviction + 1013 close code
     const telBeforeCap = await (await fetch(`${BASE_HTTP}/api/telemetry`)).json();

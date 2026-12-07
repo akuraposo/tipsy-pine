@@ -40,6 +40,8 @@ export interface UseTipsySocketReturn {
   gallery: GallerySnapshot[];
   lastEvent: EventEnvelope | null;
   lastMatchSnapshot: GallerySnapshot | null;
+  connectionNotice: string | null;
+  clearConnectionNotice: () => void;
   connectMode: (intent: ConnectIntent) => void;
   sendCursor: (x: number, y: number, selectedSlot: number | null) => void;
   placeOrnament: (slotIndex: number, hookId: string) => void;
@@ -147,6 +149,7 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
   const [lastEvent, setLastEvent] = useState<EventEnvelope | null>(null);
   const [lastMatchSnapshot, setLastMatchSnapshot] =
     useState<GallerySnapshot | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const intentRef = useRef<ConnectIntent>({ mode: "attract" });
@@ -207,6 +210,9 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
         pending1012Ref.current = false;
         setReconnectedFrom1012(false);
         setLastCloseCode(null);
+        if (intent.mode !== "attract") {
+          setConnectionNotice(null);
+        }
         setRttMs(null);
         setLastMatchSnapshot(null);
         setStatus("connecting");
@@ -241,12 +247,19 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
         if (isGraceful1012) {
           pending1012Ref.current = true;
         }
+        if (code === 1013) {
+          setConnectionNotice(
+            "Server is at capacity (60 active rooms). Retrying in 5s…"
+          );
+        }
         const attempt = reconnectAttemptsRef.current;
         reconnectAttemptsRef.current += 1;
         const delayMs =
-          isGraceful1012 && attempt === 0
-            ? 0
-            : Math.min(5000, 1000 * Math.pow(2, Math.min(2, attempt)));
+          code === 1013
+            ? 5000
+            : isGraceful1012 && attempt === 0
+              ? 0
+              : Math.min(5000, 1000 * Math.pow(2, Math.min(2, attempt)));
 
         const currentIntent = intentRef.current;
         const savedCode = activeRoomCodeRef.current;
@@ -329,7 +342,15 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
           return;
         }
 
+        if (msg.type === "error") {
+          setConnectionNotice(msg.message);
+          return;
+        }
+
         if (msg.type === "welcome") {
+          if (msg.mode !== "attract") {
+            setConnectionNotice(null);
+          }
           setPlayerId(msg.playerId);
           setRoomCode(msg.roomCode);
           activeRoomCodeRef.current = msg.roomCode;
@@ -385,6 +406,16 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
           pingIntervalRef.current = null;
         }
         wsRef.current = null;
+        if (ev.code === 4004) {
+          setLastCloseCode(4004);
+          setConnectionNotice(
+            (prev) =>
+              prev ??
+              "Room not found. Check the 5-character code or host a new party."
+          );
+          openSocket({ mode: "attract" }, false);
+          return;
+        }
         scheduleReconnect(ev.code);
       };
 
@@ -503,6 +534,10 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
     [sendJson]
   );
 
+  const clearConnectionNotice = useCallback(() => {
+    setConnectionNotice(null);
+  }, []);
+
   return {
     status,
     rttMs,
@@ -519,6 +554,8 @@ export function useTipsySocket(initialPlayerName: string): UseTipsySocketReturn 
     gallery,
     lastEvent,
     lastMatchSnapshot,
+    connectionNotice,
+    clearConnectionNotice,
     connectMode,
     sendCursor,
     placeOrnament,

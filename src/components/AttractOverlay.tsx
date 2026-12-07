@@ -11,6 +11,8 @@ interface AttractOverlayProps {
   onJoinCode: (code: string) => void;
   gallery: GallerySnapshot[];
   onPreviewSnapshot: (snap: GallerySnapshot) => void;
+  connectionNotice?: string | null;
+  onDismissNotice?: () => void;
 }
 
 function timeAgoLabel(ts: number): string {
@@ -32,13 +34,15 @@ export function AttractOverlay({
   onJoinCode,
   gallery,
   onPreviewSnapshot,
+  connectionNotice,
+  onDismissNotice,
 }: AttractOverlayProps) {
   const [joinInput, setJoinInput] = useState("");
 
   const handleJoinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = joinInput.trim().toUpperCase();
-    if (cleaned.length >= 2) {
+    if (cleaned.length >= 4) {
       onJoinCode(cleaned);
     }
   };
@@ -133,13 +137,13 @@ export function AttractOverlay({
                     e.target.value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
                   )
                 }
-                placeholder="PINE"
+                placeholder="K7M9P"
                 aria-label="Room Code"
                 className="font-mono-tabular w-24 rounded-lg border border-[#17302A]/18 bg-[#EBE3D3]/70 px-2.5 py-1.5 text-center text-xs font-semibold uppercase tracking-widest text-[#17302A] outline-none transition-colors placeholder:text-[#7A8A83] focus:border-[#C89B3C] focus:bg-[#FCF9F2] focus:ring-2 focus:ring-[#C89B3C]/35"
               />
               <button
                 type="submit"
-                disabled={joinInput.trim().length < 2}
+                disabled={joinInput.trim().length < 4}
                 className="inline-flex items-center gap-1 rounded-lg bg-[#C89B3C] px-3 py-1.5 text-xs font-semibold text-[#17302A] shadow-[0_2px_0_rgba(23,48,42,0.16)] transition-all hover:bg-[#B88C2F] disabled:opacity-45 disabled:hover:bg-[#C89B3C]"
               >
                 <span>Join</span>
@@ -147,6 +151,25 @@ export function AttractOverlay({
               </button>
             </div>
           </form>
+
+          {connectionNotice && (
+            <div
+              role="alert"
+              className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#C84630]/35 bg-[#C84630]/10 px-3 py-2 text-xs font-medium text-[#8C2B1B]"
+            >
+              <span>{connectionNotice}</span>
+              {onDismissNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissNotice}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[#8C2B1B] hover:bg-[#C84630]/15"
+                  aria-label="Dismiss notice"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

@@ -144,6 +144,8 @@ export default function App() {
     gallery,
     lastEvent,
     lastMatchSnapshot,
+    connectionNotice,
+    clearConnectionNotice,
     connectMode,
     sendCursor,
     placeOrnament,
@@ -619,6 +621,8 @@ export default function App() {
             onJoinCode={handleJoinCode}
             gallery={gallery}
             onPreviewSnapshot={(snap) => setPreviewSnapshot(snap)}
+            connectionNotice={connectionNotice}
+            onDismissNotice={clearConnectionNotice}
           />
 
           {/* Slide-over telemetry drawer if user clicks Netlify Server Live pill on Attract screen */}

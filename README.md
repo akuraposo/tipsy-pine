@@ -2,7 +2,7 @@
 
 Tipsy Pine is a 4-player holiday tree-decorating physics game built for Netlify Unwrapped 2026 (Track 1: Holiday Games). Styled after Nordic paper-cut craft (*Juleklip*) and brass ornaments, players hang weighted ornaments on a shared pine over a 60-second round while keeping the trunk inside its `±30°` tipping limit.
 
-Opening the page connects straight to a live WebSocket room where three server-side bots decorate and sway a tree at `30Hz`. From there, you can play solo against three bots in one click without signing in, or host a 4-letter party room to play across browsers and phones.
+Opening the page connects straight to a live WebSocket room where three server-side bots decorate and sway a tree at `30Hz`. From there, you can play solo against three bots in one click without signing in, or host a 5-character party room to play across browsers and phones.
 
 ## How to play
 
@@ -51,7 +51,7 @@ If `|θ|` reaches `30°` (`TIMBER!`), any active player who hung an ornament on 
 
 ### WebSocket rooms (`upgradeWebSocket`)
 
-`GET /api/ws` upgrades connections with `upgradeWebSocket(req, { idleTimeout: 30 })`. Query parameters attach browsers to the read-only `ATTRACT` room (`?mode=attract`), start a 1-human + 3-bot round (`?mode=solo`), or host and join 4-letter party rooms (`?mode=host`, `?mode=join&code=PINE`, or `/?join=PINE` on the client). Clicking `Open 2nd Player Tab` in the Party Lobby modal (or `Open 2nd Tab` in the top bar) opens a second live socket in the same room; when a human joins an active match that still has bot seats, the server swaps out a bot without restarting the round.
+`GET /api/ws` upgrades connections with `upgradeWebSocket(req, { idleTimeout: 30 })`. Query parameters attach browsers to the read-only `ATTRACT` room (`?mode=attract`), start a 1-human + 3-bot round (`?mode=solo`), or host and join cryptographically random 5-character party rooms (`?mode=host`, `?mode=join&code=SB8DY`, or `/?join=SB8DY` on the client; unknown codes return `room_not_found` / close `4004`). Clicking `Open 2nd Player Tab` in the Party Lobby modal (or `Open 2nd Tab` in the top bar) opens a second live socket in the same room; when a human joins an active match that still has bot seats, the server swaps out a bot without restarting the round.
 
 ### 30Hz torque solver and atomic hook locking (`netlify/server/physics.ts`)
 
@@ -65,7 +65,7 @@ Three bots run inside the server tick loop: Ingrid counter-balances heavy leans,
 
 `onStart` starts the `30Hz` physics interval and the persistent `ATTRACT` room. `onHealthCheck` runs every 5 seconds, reporting `utilization.game_rooms` alongside `active_rooms`, `active_sockets` (checked against `getWebSockets()`), and `tick_hz`. Matching live metrics appear in the `Netlify Server Live` telemetry panel (`Socket`, `RTT / WS`, `Tick`, `Tilt / Vel`, `Net Torque`, `Rooms`, `onShutdown`, and `onHealthCheck`) via WebSocket `state` frames and `GET /api/telemetry`.
 
-On deploy or server recycle, `onShutdown` stops the tick interval, iterates over `getWebSockets()` to close active sockets with code `1012` (`"Server restarting"`), and awaits `drained`. `src/hooks/useTipsySocket.ts` detects code `1012` and reconnects at `0ms` delay with its `sessionToken` to reclaim its seat. Idle rooms with no connected humans prune after 120 seconds.
+On deploy or server recycle, `onShutdown` stops the tick interval, iterates over `getWebSockets()` to close active sockets with code `1012` (`"Server restarting"`), and awaits `drained`. `src/hooks/useTipsySocket.ts` detects code `1012` and reconnects at `0ms` delay with its `sessionToken` to reclaim its seat, and surfaces a clear retry banner on `1013` (`Server at capacity`, capped at 60 active rooms). Idle rooms with no connected humans pause their `30Hz` simulation immediately and prune after 30 seconds.
 
 ## Local development and verification
 

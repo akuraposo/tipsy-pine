@@ -350,6 +350,12 @@ export class TipsyServerCore {
       }
       if (!room) {
         if (!this.ensureRoomCapacity()) {
+          this.sendToSocket(socket, {
+            type: "error",
+            code: "server_at_capacity",
+            message:
+              "Server is at capacity (60 active rooms). Retrying shortly…",
+          });
           socket.close(1013, "Server at capacity");
           return;
         }
@@ -376,11 +382,28 @@ export class TipsyServerCore {
       room = targetCode ? this.rooms.get(targetCode) : undefined;
 
       if (!room) {
+        if (explicitCodeParam) {
+          this.sendToSocket(socket, {
+            type: "error",
+            code: "room_not_found",
+            message: safeCode
+              ? `Room "${safeCode}" was not found. Check the 5-character code or host a new party.`
+              : "Invalid room code. Enter a 5-character party code or host a new room.",
+          });
+          socket.close(4004, "Room not found");
+          return;
+        }
         if (!this.ensureRoomCapacity()) {
+          this.sendToSocket(socket, {
+            type: "error",
+            code: "server_at_capacity",
+            message:
+              "Server is at capacity (60 active rooms). Retrying shortly…",
+          });
           socket.close(1013, "Server at capacity");
           return;
         }
-        const fallbackCode = targetCode || this.generateRoomCode();
+        const fallbackCode = this.generateRoomCode();
         room = this.createGameRoom(fallbackCode, "party", "lobby");
       }
 

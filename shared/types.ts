@@ -233,4 +233,9 @@ export type ServerMessage =
     }
   | { type: "event"; event: GameEvent }
   | { type: "pong"; clientTs: number; serverTs: number }
-  | { type: "gallery_update"; items: GallerySnapshot[] };
+  | { type: "gallery_update"; items: GallerySnapshot[] }
+  | {
+      type: "error";
+      code: "room_not_found" | "server_at_capacity";
+      message: string;
+    };
